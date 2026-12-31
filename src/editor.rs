@@ -1253,7 +1253,7 @@ impl Workspace {
             .child(icon("spark").size(px(18.)).text_color(rgb(0xc6beff)))
             .child(
                 title(if self.editing == 0 {
-                    "Crear canto con IA"
+                    "Nuevo canto"
                 } else {
                     "Editar origen"
                 })
@@ -1472,8 +1472,8 @@ impl Workspace {
         use lumina::catalog::contains_words;
         let st = &self.studio;
         let mut view = col().gap(px(12.)).child(
-            Self::segments().w(px(390.)).children(
-                ["Buscar", "Pegar letra", "Importar archivo"]
+            Self::segments().w(px(430.)).children(
+                ["Buscar", "Escribir o pegar", "Importar archivo"]
                     .into_iter()
                     .enumerate()
                     .map(|(i, label)| {
@@ -1652,16 +1652,29 @@ impl Workspace {
                         Action::Studio(Cmd::Ask),
                         cx,
                     ))
+                    // Without a box of its own there are not two of them to compare.
                     .border_0()
-                    .bg(rgb(0x1c2547)),
+                    .bg(rgba(0))
+                    .text_color(rgb(0xb0a4ff)),
                 )
-                .child(medium(self.button(
-                    "online-query",
-                    "Buscar",
-                    true,
-                    Action::Studio(Cmd::Catalog),
-                    cx,
-                ))),
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(20.))
+                        .flex_none()
+                        .mr(px(8.))
+                        .bg(rgb(0x3a465e)),
+                )
+                .child(
+                    medium(self.button(
+                        "online-query",
+                        "Buscar",
+                        true,
+                        Action::Studio(Cmd::Catalog),
+                        cx,
+                    ))
+                    .border_0(),
+                ),
         );
         let q = st.query.read(cx).value().trim().to_owned();
         let mut results = col().id("hits").flex_1().gap(px(2.)).overflow_y_scroll();
@@ -1676,6 +1689,9 @@ impl Workspace {
                 .child(subtitle("Escribe el título o describe el canto"))
                 .child(note(
                     "Buscar mira en internet. Con IA entiende lo que describes, por ejemplo «la que habla de las ofrendas».",
+                ))
+                .child(note(
+                    "¿Ya tienes la letra o estás sin internet? Usa «Escribir o pegar».",
                 ));
         }
         let section = |label: &'static str| {
@@ -1785,13 +1801,16 @@ impl Workspace {
     }
     fn structure_view(&self, cx: &mut Context<Self>) -> Div {
         let lyrics = self.lyrics.read(cx).value();
-        let order = lumina::songs::sections(&lyrics)
-            .into_iter()
-            .map(|s| s.label)
-            .filter(|v| !v.is_empty())
-            .take(8)
-            .collect::<Vec<_>>()
-            .join(" → ");
+        let parts = lumina::songs::sections(&lyrics);
+        let mut once = std::collections::HashSet::new();
+        let again = parts.iter().filter(|v| !once.insert(&v.text)).count();
+        let effect = match (again, self.repeat) {
+            (0, _) => "En esta letra no se repite ninguna.".into(),
+            (1, true) => "Se incluirá 1 repetición.".into(),
+            (1, false) => "Se quitará 1 repetición.".into(),
+            (n, true) => format!("Se incluirán {n} repeticiones."),
+            (n, false) => format!("Se quitarán {n} repeticiones."),
+        };
         let mut settings = block()
             .id("settings")
             .w(px(330.))
@@ -1807,27 +1826,15 @@ impl Workspace {
                     .id("repeat")
                     .cursor_pointer()
                     .items_start()
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(ACCENT))
-                            .when(self.repeat, |el| {
-                                el.bg(rgb(0xb0a4ff))
-                                    .child(icon("check").size(px(13.)).text_color(rgb(0x14182b)))
-                            }),
-                    )
+                    .gap(px(10.))
+                    .child(crate::interface::check_box(self.repeat))
                     .child(
                         col()
                             .flex_1()
-                            .gap_0()
-                            .child("Incluir secciones repetidas")
-                            .child(note(order).whitespace_normal()),
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().line_height(px(18.)).child("Incluir partes repetidas"))
+                            .child(note(effect).whitespace_normal()),
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.act(Action::Repeat, w, cx))),
             )
@@ -2116,28 +2123,29 @@ impl Workspace {
         let act = Action::Layer;
         let mut panel = col().gap_2().flex_none();
         if st.images {
-            let mut images = div()
-                .id("layer-media")
-                .max_h(px(130.))
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .overflow_y_scroll();
-            let mut any = false;
-            for (i, item) in self
-                .gallery
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !lumina::clips::video(&m.path))
-            {
-                any = true;
-                let name = item.name.clone();
-                images = images.child(
+            const GAP: f32 = 4.;
+            let g = &self.gallery;
+            let pictures: Vec<_> = (0..g.items.len())
+                .filter(|&i| !lumina::clips::video(&g.items[i].path))
+                .collect();
+            let count = pictures.len();
+            let size = fit(g.picker_width.get(), 74., GAP);
+            let columns = thumbs::columns(g.picker_width.get(), size, GAP);
+            let height = (count.div_ceil(columns) as f32 * (size * 0.5625 + GAP)).min(130.);
+            g.picker_thumbs.update(cx, |t, _| t.begin());
+            let images = thumbs::tiles(
+                "layer-media",
+                count,
+                columns,
+                GAP,
+                move |this, n, cx| {
+                    let i = pictures[n];
+                    let item = &this.gallery.items[i];
+                    let name = item.name.clone();
                     div()
                         .id(("image-layer", i))
-                        .w(px(74.))
-                        .h(px(42.))
+                        .w(px(size))
+                        .h(px(size * 0.5625))
                         .rounded_sm()
                         .overflow_hidden()
                         .cursor_pointer()
@@ -2146,21 +2154,29 @@ impl Workspace {
                         .hover(|el| el.border_color(rgb(ACCENT)))
                         .child(
                             img(item.thumb.clone())
+                                .image_cache(&this.gallery.picker_thumbs)
                                 .size_full()
                                 .object_fit(ObjectFit::Cover),
                         )
                         .tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.act(act(layers::Cmd::Image(i)), w, cx)
-                        })),
-                );
-            }
+                        }))
+                        .into_any_element()
+                },
+                cx,
+            );
             panel = panel
                 .child(muted("Imágenes de Multimedia"))
-                .child(if any {
-                    images
+                .child(if count > 0 {
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(height))
+                        .child(measure(&g.picker_width))
+                        .child(images.size_full())
                 } else {
-                    images.child(muted("Importa imágenes en Multimedia."))
+                    muted("Importa imágenes en Multimedia.")
                 })
                 .child(rule());
         }

@@ -70,6 +70,53 @@ impl Media {
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|e| e.to_string())
     }
+    /// Take a file out of a folder. Its copy on disk goes with `purge`.
+    pub fn remove(&self, hash: &str, folder: &str) -> Result<()> {
+        self.db
+            .execute(
+                "DELETE FROM pictures WHERE hash=? AND folder=?",
+                params![hash, folder],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    /// Delete the copy of a file that is no longer in any folder.
+    pub fn purge(&self, hash: &str) -> Result<()> {
+        let kept: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pictures WHERE hash=?)",
+                [hash],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if kept || hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        let cover: Option<u64> = self
+            .db
+            .query_row("SELECT moment FROM covers WHERE hash=?", [hash], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        // Without its thumbnail, importing the file again rebuilds all of it.
+        let mut files = vec![self.root.join(format!("{hash}.png"))];
+        files.extend(cover.map(|ms| self.cover_path(hash, ms)));
+        files.extend(["image", "video"].map(|ext| self.root.join(format!("{hash}.{ext}"))));
+        for file in files {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        for table in ["videos", "covers"] {
+            self.db
+                .execute(&format!("DELETE FROM {table} WHERE hash=?"), [hash])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
     /// The moment is part of the name, so a new cover never shows an old picture.
     pub fn cover_path(&self, hash: &str, ms: u64) -> PathBuf {
         self.root.join(format!("{hash}-{ms}.png"))
@@ -333,4 +380,30 @@ fn playlists_keep_positions_after_restart() {
     assert_eq!(saved[1].clips, list.clips);
     assert!(saved[1].repeat);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_deleted_file_leaves_nothing_and_can_come_back() {
+    let dir = std::env::temp_dir().join(format!("lumina-purge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("foto.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))
+        .save(&source)
+        .unwrap();
+    let media = Media::open(&dir).unwrap();
+    assert!(media.import(&source, "Uno").unwrap());
+    assert!(media.import(&source, "Dos").unwrap());
+    let item = media.all().unwrap().remove(0);
+    media.remove(&item.hash, "Uno").unwrap();
+    media.purge(&item.hash).unwrap();
+    // The other folder still has it.
+    assert!(item.path.is_file() && item.thumb.is_file());
+    media.remove(&item.hash, "Dos").unwrap();
+    media.purge(&item.hash).unwrap();
+    assert!(!item.path.exists() && !item.thumb.exists());
+    assert!(source.is_file() && media.all().unwrap().is_empty());
+    assert!(media.import(&source, "Uno").unwrap());
+    assert!(item.path.is_file() && item.thumb.is_file());
+    fs::remove_dir_all(&dir).unwrap();
 }

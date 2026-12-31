@@ -17,8 +17,15 @@ pub struct Bible {
 }
 
 pub fn normalize(s: &str) -> String {
+    folded(s, |_, _| {})
+}
+/// `kept` receives each byte of the result and the byte of the original it comes from.
+fn folded(s: &str, mut kept: impl FnMut(usize, usize)) -> String {
     let mut result = String::with_capacity(s.len());
-    for ch in s.chars().flat_map(char::to_lowercase) {
+    let chars = s
+        .char_indices()
+        .flat_map(|(at, c)| c.to_lowercase().map(move |c| (at, c)));
+    for (at, ch) in chars {
         let mapped = match ch {
             'á' | 'à' => 'a',
             'é' | 'è' => 'e',
@@ -33,6 +40,9 @@ pub fn normalize(s: &str) -> String {
             _ if !result.ends_with(' ') && !result.is_empty() => ' ',
             _ => continue,
         };
+        for byte in result.len()..result.len() + mapped.len_utf8() {
+            kept(byte, at);
+        }
         result.push(mapped);
     }
     if result.ends_with(' ') {
@@ -51,6 +61,73 @@ fn plain(text: &str) -> String {
             }
             out + word
         })
+}
+/// Parts of the original text that answer a search: the whole phrase, or else
+/// each of its words. Where a word stands alone, others that contain it are left.
+pub fn marks(text: &str, query: &str) -> Vec<Range<usize>> {
+    let query = normalize(query);
+    if query.is_empty() {
+        return vec![];
+    }
+    let mut origin = Vec::with_capacity(text.len());
+    let plain = folded(text, |_, at| origin.push(at));
+    let words: Vec<&str> = query.split(' ').collect();
+    let find = |needle: &str| {
+        let best = closeness(&plain, needle, &[needle]);
+        plain
+            .match_indices(needle)
+            .map(|(at, _)| at..at + needle.len())
+            .filter(|r| {
+                let starts = r.start == 0 || plain.as_bytes()[r.start - 1] == b' ';
+                let ends = r.end == plain.len() || plain.as_bytes()[r.end] == b' ';
+                match best {
+                    0 => starts && ends,
+                    1 => starts,
+                    _ => true,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = if closeness(&plain, &query, &[&query]) < 2 {
+        find(&query)
+    } else {
+        words.iter().flat_map(|w| find(w)).collect()
+    };
+    found.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut parts: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for r in found {
+        let last = origin[r.end - 1];
+        let end = last + text[last..].chars().next().map_or(0, char::len_utf8);
+        let start = origin[r.start];
+        match parts.last_mut() {
+            Some(before) if start < before.end => before.end = before.end.max(end),
+            _ => parts.push(start..end),
+        }
+    }
+    parts
+}
+/// How a verse has the words: as whole ones, as beginnings or inside others.
+/// «amor» goes before «amorreo», and «amorreo» before «clamor».
+fn closeness(text: &str, phrase: &str, words: &[&str]) -> u8 {
+    let place = |needle: &str| {
+        let mut best = 2;
+        for (at, _) in text.match_indices(needle) {
+            if at > 0 && text.as_bytes()[at - 1] != b' ' {
+                continue;
+            }
+            let end = at + needle.len();
+            if end == text.len() || text.as_bytes()[end] == b' ' {
+                return 0;
+            }
+            best = 1;
+        }
+        best
+    };
+    let together = place(phrase);
+    if words.len() == 1 || together < 2 {
+        return together;
+    }
+    2 + words.iter().map(|w| place(w)).max().unwrap_or(2)
 }
 impl Bible {
     pub fn names() -> Vec<Book> {
@@ -278,13 +355,21 @@ impl Bible {
         if q.len() < 3 {
             return vec![];
         }
-        self.verses
+        self.words(&q)
+    }
+    /// Every verse with all the words, the closest ones first and each group in
+    /// the order of the Bible. Reads the whole text in about a millisecond.
+    fn words(&self, q: &str) -> Vec<usize> {
+        let words: Vec<&str> = q.split(' ').collect();
+        let mut found: Vec<(u8, usize)> = self
+            .verses
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.normalized.contains(&q))
-            .map(|(i, _)| i)
-            .take(60)
-            .collect()
+            .filter(|(_, v)| words.iter().all(|w| v.normalized.contains(w)))
+            .map(|(i, v)| (closeness(&v.normalized, q, &words), i))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, i)| i).collect()
     }
     pub fn step(&self, idx: usize, forward: bool) -> Option<usize> {
         if forward {
@@ -418,5 +503,51 @@ mod names {
         // Two books may share it, and then the operator chooses.
         assert!(b.search("ma 5:3").len() > 1);
         assert!(b.search("xyz 5:3").is_empty());
+    }
+    #[test]
+    fn whole_words_come_first_and_nothing_is_left_out() {
+        let b = Bible::load();
+        let found = b.search("amor");
+        let whole = |i: &usize| b.verses[*i].normalized.split(' ').any(|w| w == "amor");
+        let total = b.verses.iter().filter(|v| v.normalized.contains("amor"));
+        assert_eq!(found.len(), total.count());
+        let first = found.iter().take_while(|i| whole(i)).count();
+        assert!(first > 60);
+        assert!(!found[first..].iter().any(whole));
+        assert!(found[..first].is_sorted());
+    }
+    #[test]
+    fn the_words_can_be_apart_and_in_any_order() {
+        let b = Bible::load();
+        let john = b.search("Juan 3:16")[0];
+        assert!(b.search("mundo dios amó").contains(&john));
+        assert_eq!(b.search("en el principio crió")[0], 0);
+        assert!(b.search("zzz dios").is_empty());
+    }
+    #[test]
+    fn marks_point_at_the_original_text() {
+        let shown = |text: &str, q: &str| -> Vec<String> {
+            marks(text, q)
+                .into_iter()
+                .map(|r| text[r].to_owned())
+                .collect()
+        };
+        let john = "«Porque de tal manera AMÓ Dios al mundo, que ha dado…»";
+        assert_eq!(shown(john, "mundo dios amo"), ["AMÓ", "Dios", "mundo"]);
+        assert_eq!(shown(john, "dios al mundo"), ["Dios al mundo"]);
+        assert_eq!(shown(john, "mundo que"), ["mundo, que"]);
+        assert_eq!(shown("El amor de los amorreos", "amor"), ["amor"]);
+        assert_eq!(shown("De los amorreos", "amor"), ["amor"]);
+        assert_eq!(shown("El clamor", "amor"), ["amor"]);
+        assert_eq!(shown("Señor, ¡óyeme!", "padre oyeme"), ["óyeme"]);
+        assert_eq!(shown("Señor, ¡óyeme!", "señor oyeme"), ["Señor, ¡óyeme"]);
+        assert!(shown(john, "  ").is_empty() && shown("", "amor").is_empty());
+        // Any verse and any search give valid cuts.
+        let b = Bible::load();
+        for v in &b.verses {
+            for r in marks(&v.text, "de la señor") {
+                assert!(!v.text[r].is_empty());
+            }
+        }
     }
 }

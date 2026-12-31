@@ -35,6 +35,10 @@ pub struct Reader {
     live: Option<usize>,
     pub part: usize,
     results: Vec<usize>,
+    /// Position in the results. Only the visible ones are drawn.
+    /// The wheel never goes past the rows already measured, so the margin is
+    /// wide enough for a fast one.
+    pub matches: ListState,
     passage: Option<std::ops::Range<usize>>,
     /// Projected verse and local time.
     history: Vec<(usize, String)>,
@@ -125,6 +129,7 @@ impl Reader {
                         Some(range) => vec![range.start],
                         None => r.bible.search(&q),
                     };
+                    r.matches.reset(r.results.len());
                     r.show_matches = !q.trim().is_empty() && r.results.len() != 1;
                     if let [idx] = r.results[..] {
                         r.go(idx)
@@ -167,6 +172,15 @@ impl Reader {
                 return;
             }
             let key = e.keystroke.key.as_str();
+            if this.removing.is_some() {
+                if key == "escape" {
+                    this.act(Action::Remove(remove::Cmd::Keep), w, cx);
+                }
+                return;
+            }
+            if key == "escape" && this.page == Page::Media && this.gallery.selected.is_some() {
+                return this.act(Action::Gallery(gallery::Command::Unselect), w, cx);
+            }
             if this.topic.open && this.page == Page::Home {
                 if key == "escape" {
                     this.act(Action::Topic(topic::Cmd::Window), w, cx);
@@ -271,6 +285,7 @@ impl Reader {
             live: None,
             part: 0,
             results: vec![],
+            matches: ListState::new(0, ListAlignment::Top, px(900.)),
             passage: None,
             history: vec![],
             testament: None,
@@ -419,6 +434,13 @@ fn source(db: &Library, id: &str) -> Result<Source, String> {
     let data = db.download(id).map_err(|e| e.to_string())?;
     Ok(Source::Free(v, data))
 }
+/// 4218 as «4.218».
+fn thousands(n: usize) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    format!("{}.{:03}", n / 1000, n % 1000)
+}
 impl Workspace {
     /// Reading a version takes a moment, so the window never waits for it.
     fn open_version(&mut self, id: String, short: String, cx: &mut Context<Self>) {
@@ -450,6 +472,7 @@ impl Workspace {
                         r.part = 0;
                         r.passage = None;
                         r.results.clear();
+                        r.matches.reset(0);
                         r.show_matches = false;
                         r.reveal();
                         if let Err(e) = this.db.store("bible", &this.reader.version) {
@@ -1382,6 +1405,42 @@ impl Workspace {
                 .child(panel),
         )
     }
+    fn found_verse(&self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let r = &self.reader;
+        let Some(&i) = r.results.get(n) else {
+            return div().into_any_element();
+        };
+        let text = r.bible.verses[i].text.clone();
+        let marked = HighlightStyle {
+            color: Some(rgb(0xffde86).into()),
+            background_color: Some(rgba(0xffde8626).into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let marks: Vec<_> = lumina::bible::marks(&text, &r.search.read(cx).value())
+            .into_iter()
+            .map(|part| (part, marked))
+            .collect();
+        div()
+            .w_full()
+            .pb_2()
+            .child(
+                card()
+                    .id(("match", i))
+                    .cursor_pointer()
+                    .hover(|el| el.border_color(rgb(ACCENT)))
+                    .child(title(r.bible.reference(i)))
+                    .child(
+                        div().whitespace_normal().child(
+                            StyledText::new(SharedString::from(text)).with_highlights(marks),
+                        ),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.act(Action::Bible(Command::Browse(i)), w, cx)
+                    })),
+            )
+            .into_any_element()
+    }
     pub fn bible_view(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let r = &self.reader;
         let b = &r.bible;
@@ -1517,32 +1576,21 @@ impl Workspace {
                 _ => self.number_chooser(kind == Picker::Verse, cx),
             });
         } else if r.show_matches {
-            let mut matches = col().flex_1().id("matches").overflow_y_scroll();
-            for &i in &r.results {
-                matches = matches.child(
-                    card()
-                        .id(("match", i))
-                        .flex_none()
-                        .cursor_pointer()
-                        .hover(|el| el.border_color(rgb(ACCENT)))
-                        .child(title(b.reference(i)))
-                        .child(
-                            div()
-                                .whitespace_normal()
-                                .child(SharedString::from(b.verses[i].text.clone())),
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.act(Action::Bible(Command::Browse(i)), w, cx)
-                        })),
-                );
-            }
-            body = body
-                .child(muted(if r.results.is_empty() {
-                    "Sin resultados. Prueba «jn 4 1» o una frase."
-                } else {
-                    "Selecciona una referencia para leer el capítulo antes de proyectar."
-                }))
-                .child(matches);
+            let hint = match r.results.len() {
+                0 => "Sin resultados. Prueba «jn 4 1» o unas palabras del versículo.".into(),
+                n => format!(
+                    "{} versículos. Elige uno para leer el capítulo antes de proyectar.",
+                    thousands(n)
+                ),
+            };
+            body = body.child(muted(hint)).child(
+                list(
+                    r.matches.clone(),
+                    cx.processor(|this, n: usize, _, cx| this.found_verse(n, cx)),
+                )
+                .flex_1()
+                .min_h_0(),
+            );
         } else {
             let pinned = r.marks[1].contains(&r.cursor);
             let starred = r.marks[0].contains(&r.cursor);

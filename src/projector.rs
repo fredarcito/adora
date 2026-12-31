@@ -33,6 +33,15 @@ pub enum Framing {
     /// No bars and no cropping. The picture is distorted.
     Stretch,
 }
+impl Framing {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Whole => "Original",
+            Self::Fill => "Llenar",
+            Self::Stretch => "Estirar",
+        }
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Scene {
     pub text: String,

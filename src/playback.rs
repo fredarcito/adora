@@ -330,8 +330,8 @@ impl Loop {
         Self::open(path, frame, cut, true, (Self::W, Self::H))
     }
     /// A part of the video, a single time.
-    pub fn once(path: &Path, cut: Cut, size: (u32, u32)) -> Self {
-        Self::open(path, Framing::Whole, cut, false, size)
+    pub fn once(path: &Path, frame: Framing, cut: Cut, size: (u32, u32)) -> Self {
+        Self::open(path, frame, cut, false, size)
     }
     fn open(path: &Path, frame: Framing, cut: Cut, looped: bool, size: (u32, u32)) -> Self {
         let (frames, decoder) = Picture::open(

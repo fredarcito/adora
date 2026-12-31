@@ -197,6 +197,19 @@ impl RenderOnce for Spin {
             )
     }
 }
+pub fn check_box(on: bool) -> Div {
+    div()
+        .size(px(18.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if on { BLUE } else { 0x4a5876 }))
+        .bg(rgb(if on { BLUE } else { BG }))
+        .when(on, |el| el.child(icon("check").size(px(12.))))
+}
 /// Middle of an area whose content is on its way.
 pub fn loading(id: &'static str, text: impl Into<SharedString>) -> Div {
     col()
@@ -417,8 +430,7 @@ fn hint(id: &ElementId) -> Option<&'static str> {
         "update" => "Reemplaza el canto que ya tienes con este",
         "copy" => "Conserva el anterior y guarda este aparte",
         "resume" => "Abre el último canto que quedó sin guardar",
-        "new" => "Crea un canto pegando la letra",
-        "new-ai" => "Busca un canto y prepara sus diapositivas",
+        "new" => "Busca un canto, escríbelo o impórtalo",
         "backgrounds-toggle" => "Muestra u oculta la franja de fondos",
         "filter-motion" => "Muestra solo los fondos de video",
         "project" => "Muestra esto a la congregación en la pantalla indicada debajo",
@@ -442,9 +454,11 @@ fn hint(id: &ElementId) -> Option<&'static str> {
         "get-key" => "Abre la web del servicio para crear una clave",
         "scan" => "Vuelve a buscar los monitores conectados",
         "identify" => "Muestra su número en ese monitor",
-        "trim" => "Elige dónde empieza, dónde termina y su portada. El archivo original no cambia",
+        "trim" => "Recorte, portada y encuadre propio. El archivo original no cambia",
         "frame-whole" => "Respeta la proporción original, sin recortar. Puede dejar franjas negras",
-        "frame-fill" => "Cubre la pantalla recortando los bordes. Se recuerda para este archivo",
+        "frame-fill" => {
+            "Cubre la pantalla recortando los bordes. Vale para todas las fotos y videos"
+        }
         "frame-stretch" => "Cubre la pantalla sin recortar, pero deforma la imagen",
         "moving-preview" => {
             "Mueve el video en esta vista previa. Apágalo en equipos modestos. La proyección no cambia"
@@ -967,23 +981,54 @@ impl Workspace {
         // Before projecting, Multimedia shows a file. The slides belong to a song.
         if self.page == Page::Media && self.output.is_none() {
             let g = &self.gallery;
-            let text = g.selected.and_then(|i| g.items.get(i)).map_or_else(
-                || "Elige un archivo".into(),
-                |item| {
-                    if lumina::clips::video(&item.path) {
-                        let time = lumina::clips::clock(g.length(item));
-                        format!("{time} · {}", item.name)
-                    } else {
-                        item.name.clone()
-                    }
-                },
-            );
-            return div()
+            let Some(item) = g.selected.and_then(|i| g.items.get(i)) else {
+                return div()
+                    .flex_none()
+                    .h(px(24.))
+                    .line_height(px(24.))
+                    .text_size(px(13.))
+                    .text_center()
+                    .child("Logo");
+            };
+            let video = lumina::clips::video(&item.path);
+            let t = &self.trailer;
+            let playing = (t.on || t.asked) && !t.held;
+            return row()
                 .flex_none()
-                .text_size(px(13.))
-                .text_center()
-                .truncate()
-                .child(text);
+                .when(video, |el| {
+                    el.child(self.symbol(
+                        "hold-preview",
+                        if playing { "pause" } else { "play" },
+                        if playing {
+                            "Pausar la vista previa"
+                        } else {
+                            "Ver el video aquí, sin proyectarlo"
+                        },
+                        false,
+                        Action::HoldPreview,
+                        cx,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .text_center()
+                        .truncate()
+                        .child(item.name.clone()),
+                )
+                .when(video, |el| {
+                    el.child(muted(lumina::clips::clock(g.length(item))))
+                })
+                .child(self.symbol(
+                    "let-go",
+                    "close",
+                    "Quitar la selección",
+                    false,
+                    Action::Gallery(gallery::Command::Unselect),
+                    cx,
+                ));
         }
         if (logo || self.output.is_none())
             && !self.follows_bible()
@@ -1088,7 +1133,9 @@ impl Workspace {
             .gap_2()
             .child(self.live_nav(cx));
         // Only where it changes something: a video chosen and not projected yet.
-        let moving = self.trailer_source().map(|_| {
+        // A file of Multimedia has its own play button.
+        let own = self.own_preview();
+        let moving = self.trailer_source().filter(|_| !own).map(|_| {
             self.toggle(
                 "moving-preview",
                 "Video en movimiento",
@@ -1259,16 +1306,23 @@ impl Workspace {
         };
         if let Some(i) = framed {
             use crate::projector::Framing;
-            let now = self.gallery.frame(Some(&self.gallery.items[i].path));
+            let path = &self.gallery.items[i].path;
+            let logo = self.gallery.is_logo(path);
+            let own = self.gallery.own(path).filter(|_| !logo);
+            let now = if logo {
+                self.gallery.frame(Some(path))
+            } else {
+                self.gallery.usual_frame(path)
+            };
             let mut choice = Self::segments().flex_none();
-            for (id, label, frame) in [
-                ("frame-whole", "Original", Framing::Whole),
-                ("frame-fill", "Llenar", Framing::Fill),
-                ("frame-stretch", "Estirar", Framing::Stretch),
+            for (id, frame) in [
+                ("frame-whole", Framing::Whole),
+                ("frame-fill", Framing::Fill),
+                ("frame-stretch", Framing::Stretch),
             ] {
                 choice = choice.child(self.segment(
                     id,
-                    label,
+                    frame.name(),
                     now == frame,
                     Action::Gallery(gallery::Command::Frame(i, frame)),
                     cx,
@@ -1281,6 +1335,24 @@ impl Workspace {
                     .child(muted("Encuadre").flex_none())
                     .child(choice.flex_1()),
             );
+            // Otherwise the buttons above would seem broken.
+            controls = controls.children(own.map(|frame| {
+                row()
+                    .id("own-frame")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .child(
+                        muted(format!("Este video usa el suyo: {}", frame.name()))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(div().flex_none().text_color(rgb(ACCENT)).child("Cambiar"))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.act(Action::Gallery(gallery::Command::Trim(i)), w, cx)
+                    }))
+            }));
         }
         let mut levels = col()
             .flex_none()

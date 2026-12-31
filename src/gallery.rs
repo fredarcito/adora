@@ -1,8 +1,12 @@
 use super::*;
 use crate::projector::{Cut, Framing};
+use crate::thumbs::{self, Thumbs, tiles};
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::slider::{SliderEvent, SliderState};
-use lumina::media::{Item, Media};
+use lumina::{
+    catalog,
+    media::{Item, Media},
+};
 use std::path::PathBuf;
 
 // Keep bundled artwork separate from user imports, playlists and library search.
@@ -109,7 +113,9 @@ pub struct Gallery {
     builtins: Option<bool>,
     quick: usize,
     favorites: Vec<String>,
-    /// Files that do not use the whole picture with bars.
+    /// Framing of every photo and video, chosen in the live panel.
+    framing: Framing,
+    /// Videos with their own framing, which wins over the general one. Also the logo.
     frames: std::collections::BTreeMap<String, Framing>,
     /// Videos that start later or end sooner than their file.
     pub cuts: std::collections::BTreeMap<String, Cut>,
@@ -121,6 +127,15 @@ pub struct Gallery {
     pub table: bool,
     width: std::rc::Rc<std::cell::Cell<f32>>,
     bg_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Width of the image picker of the layers.
+    pub picker_width: std::rc::Rc<std::cell::Cell<f32>>,
+    thumbs: Entity<Thumbs>,
+    pub scroll: UniformListScrollHandle,
+    top: thumbs::Top,
+    bg_scroll: UniformListScrollHandle,
+    bg_top: thumbs::Top,
+    bg_thumbs: Entity<Thumbs>,
+    pub picker_thumbs: Entity<Thumbs>,
     videos_only: bool,
     filter: usize,
     pub root: PathBuf,
@@ -134,6 +149,12 @@ pub struct Gallery {
     pub bg_query: Entity<InputState>,
     bg_size: Entity<SliderState>,
     pub background: Option<PathBuf>,
+}
+/// What the media page shows in one tile.
+#[derive(Clone, Copy)]
+enum Tile {
+    File(usize),
+    Deck(usize),
 }
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -156,6 +177,7 @@ pub enum Command {
     Background(usize),
     Import(bool),
     Select(usize),
+    Unselect,
     Folder(usize),
     Apply,
     Clear,
@@ -171,7 +193,7 @@ impl Gallery {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let bg_query = input("Buscar carpeta", 1, w, cx);
+        let bg_query = input("Buscar fondos", 1, w, cx);
         let bg_size = cx.new(|_| {
             SliderState::new()
                 .min(75.)
@@ -199,6 +221,11 @@ impl Gallery {
             art,
             builtins: None,
             quick: 0,
+            framing: db
+                .setting("media_framing")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
             frames: db
                 .setting("media_frames")
                 .ok()
@@ -217,9 +244,17 @@ impl Gallery {
                 .unwrap_or_default(),
             usual_logo: own_logo(&root),
             logo: db.setting("logo").ok().flatten().unwrap_or_default(),
-            table: false,
+            table: db.setting("media-rows").ok().flatten().unwrap_or(false),
             width: Default::default(),
             bg_width: Default::default(),
+            picker_width: Default::default(),
+            thumbs: Thumbs::create(cx),
+            scroll: Default::default(),
+            top: Default::default(),
+            bg_scroll: Default::default(),
+            bg_top: Default::default(),
+            bg_thumbs: Thumbs::create(cx),
+            picker_thumbs: Thumbs::create(cx),
             videos_only: false,
             filter: 0,
             root,
@@ -239,8 +274,23 @@ impl Gallery {
 
 impl Workspace {
     pub fn gallery_command(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(cmd, Command::Project)
+            && let Some((list, i)) = self.picked_clip()
+        {
+            // Chosen in a playlist, which goes on from there.
+            return self.start_clip(list, i, cx);
+        }
         let base = self.base_scene();
         let mut shown = None;
+        // A search covers every folder, so choosing one of them ends it.
+        let search = match cmd {
+            Command::Folder(_) | Command::Quick(_) => Some(&self.gallery.query),
+            Command::BgFolder(_) | Command::Builtin(_) => Some(&self.gallery.bg_query),
+            _ => None,
+        };
+        if let Some(search) = search.filter(|v| !v.read(cx).value().is_empty()) {
+            search.update(cx, |v, cx| v.set_value("", w, cx));
+        }
         let g = &mut self.gallery;
         match cmd {
             Command::Filter(filter) => {
@@ -260,7 +310,12 @@ impl Workspace {
                 g.builtins = None;
                 g.bg_folder = index.map(|i| g.items[i].folder.clone());
             }
-            Command::Table(on) => g.table = on,
+            Command::Table(on) => {
+                g.table = on;
+                if let Err(e) = self.db.store("media-rows", &on) {
+                    self.notice = e;
+                }
+            }
             Command::Quick(n) => {
                 g.quick = n;
                 g.folder = None;
@@ -322,31 +377,24 @@ impl Workspace {
             }
             Command::Frame(i, frame) => {
                 let item = &g.items[i];
-                let (path, duration) = (item.path.clone(), item.duration);
-                let mut frames = g.frames.clone();
-                frames.insert(item.hash.clone(), frame);
-                frames.retain(|_, v| *v != Framing::Whole);
-                if frames == g.frames {
-                    return;
-                }
-                if let Err(e) = self.db.store("media_frames", &frames) {
-                    self.notice = e;
-                    return;
-                }
-                g.frames = frames;
-                let mut scene = base;
-                if self.output.is_some() && scene.photo.as_ref() == Some(&path) {
-                    if lumina::clips::video(&path) && !self.queue.done {
-                        // Continue from the same moment with the other framing.
-                        scene.offset_ms = self.elapsed(duration);
-                        self.queue.frames = 0;
-                        self.queue.serial += 1;
-                        scene.token = self.queue.serial;
-                    }
-                    self.send_scene(scene, cx);
+                if g.is_logo(&item.path) {
+                    let hash = item.hash.clone();
+                    self.own_frame(hash, Some(frame), cx)
+                } else {
+                    let own = g.frames.clone();
+                    self.reframe(frame, own, cx)
                 }
             }
-            Command::Select(i) => g.selected = Some(i),
+            Command::Select(i) => {
+                g.selected = Some(i);
+                self.queue.picked = None;
+                self.trailer.held = false;
+                self.trailer.asked = false;
+            }
+            Command::Unselect => {
+                g.selected = None;
+                self.queue.picked = None;
+            }
             Command::Logo(i) => {
                 let hash = g.items[i].hash.clone();
                 let logo = (g.logo.as_ref() != Some(&hash)).then_some(hash);
@@ -408,12 +456,18 @@ impl Workspace {
             }
             Command::Trim(i) => {
                 let item = &g.items[i];
-                if !item.path.is_file() || item.duration < 2000 {
-                    self.notice = "Este video no se puede recortar.".into();
+                if !item.path.is_file() || item.duration == 0 {
+                    self.notice = "Este video no se puede abrir.".into();
                     return;
                 }
                 let cut = g.cut(Some(&item.path));
-                self.trimmer = Some(trim::Trimmer::open(item, cut, cx));
+                self.trimmer = Some(trim::Trimmer::open(
+                    item,
+                    cut,
+                    g.own(&item.path),
+                    g.usual_frame(&item.path),
+                    cx,
+                ));
             }
             Command::Folder(i) => {
                 if g.filter == 3 {
@@ -557,7 +611,7 @@ impl Workspace {
         }
         studio::sidebar()
             .child(self.library_tabs(cx))
-            .child(finder(&g.query))
+            .child(finder(&g.query).cleanable(true))
             .child(quick)
             .child(
                 row()
@@ -608,25 +662,171 @@ impl Workspace {
                     ),
             )
     }
+    fn file_tile(&self, i: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let g = &self.gallery;
+        let item = &g.items[i];
+        let is_video = lumina::clips::video(&item.path);
+        let on = g.selected == Some(i);
+        let favorite = g.favorites.contains(&item.hash);
+        let star = div()
+            .id(("media-fav", i))
+            .flex_none()
+            .when(!favorite, |el| {
+                el.invisible().group_hover("media-card", |el| el.visible())
+            })
+            .child(
+                icon(if favorite { "star-on" } else { "star" })
+                    .size(px(12.))
+                    .text_color(rgb(if favorite { 0xffd16d } else { 0xf3f5fb })),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.act(Action::Gallery(Command::Favorite(i)), w, cx)
+            }));
+        let symbol = icon(if is_video { "film" } else { "media" }).size(px(12.));
+        let name = div().flex_1().min_w_0().truncate().child(item.name.clone());
+        let card = div()
+            .id(("photo", i))
+            .group("media-card")
+            .cursor_pointer()
+            .when(is_video, |el| {
+                el.on_drag(
+                    queue::Drag {
+                        from: None,
+                        hash: item.hash.clone(),
+                        name: item.name.clone(),
+                    },
+                    |d, _, _, cx| cx.new(|_| d.clone()),
+                )
+            })
+            .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                // One click prepares or lets go. Only two clicks project.
+                match e.click_count() {
+                    1 if this.gallery.selected == Some(i) => {
+                        this.act(Action::Gallery(Command::Unselect), w, cx)
+                    }
+                    1 => this.act(Action::Gallery(Command::Select(i)), w, cx),
+                    2 => {
+                        this.act(Action::Gallery(Command::Select(i)), w, cx);
+                        this.act(Action::Gallery(Command::Project), w, cx)
+                    }
+                    _ => {}
+                }
+            }));
+        let card = if g.table {
+            card.w_full().child(
+                row()
+                    .h(px(30.))
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(if on { BLUE } else { PANEL }))
+                    .child(
+                        img(item.thumb.clone())
+                            .image_cache(&g.thumbs)
+                            .w(px(40.))
+                            .h(px(23.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(symbol)
+                    .child(name)
+                    .child(star)
+                    .child(muted(item.folder.clone()))
+                    .when(is_video, |el| {
+                        el.child(muted(lumina::clips::clock(g.length(item))))
+                    }),
+            )
+        } else {
+            card.w(px(size))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(size * 0.5625))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(rgb(if on { ACCENT } else { EDGE }))
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .child(
+                            img(item.thumb.clone())
+                                .image_cache(&g.thumbs)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .when(on && is_video, |el| {
+                            el.children(
+                                self.in_panel_video()
+                                    .map(|v| div().absolute().inset_0().child(v)),
+                            )
+                        })
+                        .child(div().absolute().top(px(5.)).right(px(5.)).child(star))
+                        .when(is_video, |el| el.child(time_badge(g.length(item)))),
+                )
+                .child(row().h(px(20.)).gap_1().px_1().child(symbol).child(name))
+        };
+        // Each menu keeps its state under the name of its own wrapper.
+        div()
+            .id(("photo-menu", i))
+            .when(g.table, |el| el.w_full())
+            .child(card.context_menu(self.media_menu(i, None, cx)))
+            .into_any_element()
+    }
+    fn deck_tile(&self, i: usize, size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let g = &self.gallery;
+        let deck = &self.songs[i];
+        let line = row()
+            .h(px(20.))
+            .gap_1()
+            .px_1()
+            .child(icon("deck").size(px(12.)))
+            .child(div().flex_1().truncate().child(deck.title.clone()));
+        let card =
+            div()
+                .id(("deck", i))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.act(Action::Studio(studio::Cmd::UseSong(i)), w, cx)
+                }));
+        let card = if g.table {
+            card.w_full()
+                .child(line.h(px(30.)).px_2().rounded_sm().bg(rgb(PANEL)))
+        } else {
+            card.w(px(size))
+                .child(
+                    div()
+                        .h(px(size * 0.5625))
+                        .rounded_md()
+                        .border_2()
+                        .border_color(rgb(EDGE))
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .overflow_hidden()
+                        .child(self.styled(&deck.slides[0], size / 1920., false)),
+                )
+                .child(line)
+        };
+        div()
+            .id(("deck-menu", deck.id as usize))
+            .when(g.table, |el| el.w_full())
+            .child(card.context_menu(self.song_menu(i, cx)))
+            .into_any_element()
+    }
     pub fn gallery_view(&self, cx: &mut Context<Self>) -> Div {
         let g = &self.gallery;
-        let query = g.query.read(cx).value().to_lowercase();
+        let query = g.query.read(cx).value().trim().to_owned();
+        let asked = catalog::searchable(&query);
+        // A search looks in the whole library, as the one of the songs does.
+        let everywhere = !asked.is_empty();
         const GAP: f32 = 8.;
         let size = fit(g.width.get(), g.size.read(cx).value().start(), GAP);
-        let mut grid = div()
-            .id("pictures")
-            .size_full()
-            .flex()
-            .flex_wrap()
-            .content_start()
-            .overflow_y_scroll()
-            .gap(px(if g.table { 2. } else { GAP }));
+        g.thumbs.update(cx, |t, _| t.begin());
+        g.top
+            .follow((&asked, &g.folder, g.quick, g.filter, g.table), &g.scroll);
         let mut shown: Vec<usize> = (0..g.items.len())
             .filter(|&i| {
                 let item = &g.items[i];
                 let video = lumina::clips::video(&item.path);
-                g.folder.as_ref().is_none_or(|f| f == &item.folder)
-                    && item.name.to_lowercase().contains(&query)
+                (everywhere || g.folder.as_ref().is_none_or(|f| f == &item.folder))
+                    && found(item, &asked)
                     && match g.filter {
                         1 => video,
                         2 => !video,
@@ -634,167 +834,65 @@ impl Workspace {
                         _ => true,
                     }
                     && match g.quick {
+                        _ if everywhere => true,
                         1 => g.favorites.contains(&item.hash),
                         2 => g.recent.contains(&item.hash),
                         _ => true,
                     }
             })
             .collect();
-        if g.quick == 2 {
+        if g.quick == 2 && !everywhere {
             shown.sort_by_key(|i| g.recent.iter().position(|h| *h == g.items[*i].hash));
         }
-        let mut count = shown.len();
-        for i in shown {
-            let item = &g.items[i];
-            let is_video = lumina::clips::video(&item.path);
-            let on = g.selected == Some(i);
-            let favorite = g.favorites.contains(&item.hash);
-            let star = div()
-                .id(("media-fav", i))
-                .flex_none()
-                .when(!favorite, |el| {
-                    el.invisible().group_hover("media-card", |el| el.visible())
-                })
-                .child(
-                    icon(if favorite { "star-on" } else { "star" })
-                        .size(px(12.))
-                        .text_color(rgb(if favorite { 0xffd16d } else { 0xf3f5fb })),
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    this.act(Action::Gallery(Command::Favorite(i)), w, cx)
-                }));
-            let symbol = icon(if is_video { "film" } else { "media" }).size(px(12.));
-            let name = div().flex_1().min_w_0().truncate().child(item.name.clone());
-            let card = div()
-                .id(("photo", i))
-                .group("media-card")
-                .cursor_pointer()
-                .when(is_video, |el| {
-                    el.on_drag(
-                        queue::Drag {
-                            from: None,
-                            hash: item.hash.clone(),
-                            name: item.name.clone(),
-                        },
-                        |d, _, _, cx| cx.new(|_| d.clone()),
-                    )
-                })
-                .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                    this.act(Action::Gallery(Command::Select(i)), w, cx);
-                    if e.click_count() == 2 {
-                        this.act(Action::Gallery(Command::Project), w, cx)
-                    }
-                }));
-            let card = if g.table {
-                card.w_full().child(
-                    row()
-                        .h(px(30.))
-                        .px_2()
-                        .rounded_sm()
-                        .bg(rgb(if on { BLUE } else { PANEL }))
-                        .child(
-                            img(item.thumb.clone())
-                                .w(px(40.))
-                                .h(px(23.))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .child(symbol)
-                        .child(name)
-                        .child(star)
-                        .child(muted(item.folder.clone()))
-                        .when(is_video, |el| {
-                            el.child(muted(lumina::clips::clock(g.length(item))))
-                        }),
-                )
-            } else {
-                card.w(px(size))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(size * 0.5625))
-                            .rounded_md()
-                            .overflow_hidden()
-                            .border_2()
-                            .border_color(rgb(if on { ACCENT } else { EDGE }))
-                            .hover(|s| s.border_color(rgb(ACCENT)))
-                            .child(
-                                img(item.thumb.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                            .when(on && is_video, |el| {
-                                el.children(
-                                    self.in_panel_video()
-                                        .map(|v| div().absolute().inset_0().child(v)),
-                                )
-                            })
-                            .child(div().absolute().top(px(5.)).right(px(5.)).child(star))
-                            .when(is_video, |el| el.child(time_badge(g.length(item)))),
-                    )
-                    .child(row().h(px(20.)).gap_1().px_1().child(symbol).child(name))
-            };
-            // Each menu keeps its state under the name of its own wrapper.
-            grid = grid.child(
-                div()
-                    .id(("photo-menu", i))
-                    .when(g.table, |el| el.w_full())
-                    .child(card.context_menu(self.media_menu(i, None, cx))),
+        let mut shown: Vec<_> = shown.into_iter().map(Tile::File).collect();
+        if (everywhere || g.folder.is_none() && g.quick == 0) && matches!(g.filter, 0 | 3) {
+            shown.extend(
+                self.songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.info.presentation && s.matches(&query))
+                    .map(|(i, _)| Tile::Deck(i)),
             );
         }
-        if g.folder.is_none() && g.quick == 0 && matches!(g.filter, 0 | 3) {
-            for (i, deck) in self
-                .songs
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.info.presentation && s.matches(&query))
-            {
-                count += 1;
-                let line = row()
-                    .h(px(20.))
-                    .gap_1()
-                    .px_1()
-                    .child(icon("deck").size(px(12.)))
-                    .child(div().flex_1().truncate().child(deck.title.clone()));
-                let card = div().id(("deck", i)).cursor_pointer().on_click(cx.listener(
-                    move |this, _, w, cx| this.act(Action::Studio(studio::Cmd::UseSong(i)), w, cx),
-                ));
-                grid = grid.child(if g.table {
-                    card.w_full()
-                        .child(line.h(px(30.)).px_2().rounded_sm().bg(rgb(PANEL)))
+        let count = shown.len();
+        let grid = if count == 0 {
+            col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(icon("media").size(px(30.)).text_color(rgb(ACCENT)))
+                .child(muted(if g.items.is_empty() {
+                    "Importa carpetas, imágenes y videos de este equipo."
+                } else if everywhere {
+                    "Ningún archivo coincide con la búsqueda."
                 } else {
-                    card.w(px(size))
-                        .child(
-                            div()
-                                .h(px(size * 0.5625))
-                                .rounded_md()
-                                .border_2()
-                                .border_color(rgb(EDGE))
-                                .hover(|s| s.border_color(rgb(ACCENT)))
-                                .overflow_hidden()
-                                .child(self.styled(&deck.slides[0], size / 1920., false)),
-                        )
-                        .child(line)
-                });
-            }
-        }
-        if count == 0 {
-            grid = grid.child(
-                col()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(icon("media").size(px(30.)).text_color(rgb(ACCENT)))
-                    .child(muted(if g.items.is_empty() {
-                        "Importa carpetas, imágenes y videos de este equipo."
-                    } else {
-                        "No hay archivos con estos filtros."
-                    })),
+                    "No hay archivos con estos filtros."
+                }))
+                .into_any_element()
+        } else {
+            let (columns, gap) = if g.table {
+                (1, 2.)
+            } else {
+                (thumbs::columns(g.width.get(), size, GAP), GAP)
+            };
+            tiles(
+                "pictures",
+                count,
+                columns,
+                gap,
+                move |this, n, cx| match shown[n] {
+                    Tile::File(i) => this.file_tile(i, size, cx),
+                    Tile::Deck(i) => this.deck_tile(i, size, cx),
+                },
+                cx,
             )
-        }
+            .track_scroll(g.scroll.clone())
+            .size_full()
+            .into_any_element()
+        };
         let place = match (&g.folder, g.quick) {
+            _ if everywhere => format!("Resultados de «{query}»"),
             (Some(name), _) => name.clone(),
             (_, 1) => "Favoritos".into(),
             (_, 2) => "Recientes".into(),
@@ -910,8 +1008,8 @@ impl Workspace {
                         el.child(self.tool(
                             "trim",
                             "scissors",
-                            "Recorte y portada",
-                            !g.cuts.is_empty() && g.cuts.contains_key(&item.hash),
+                            "Ajustar video",
+                            g.cuts.contains_key(&item.hash) || g.own(&item.path).is_some(),
                             Action::Gallery(Command::Trim(i)),
                             cx,
                         ))
@@ -924,6 +1022,14 @@ impl Workspace {
                             cx,
                         ))
                     })
+                    .child(self.symbol(
+                        "file-remove",
+                        "trash",
+                        "Eliminar de la biblioteca",
+                        false,
+                        Action::Remove(remove::Cmd::AskFile(i)),
+                        cx,
+                    ))
                     .child(self.tool(
                         "use",
                         "media",
@@ -948,31 +1054,93 @@ impl Workspace {
         let idle = match g.selected.and_then(|i| g.items.get(i)) {
             Some(item) => media_preview(&item.thumb, g.frame(Some(&item.path)))
                 .children(self.in_panel_video()),
-            None => self.in_panel(|| self.visual("", false)),
+            None => self.in_panel(|| self.logo_preview()),
         };
         let side = self.media_side(cx);
         let open = if g.selected.is_some() {
             Action::Gallery(Command::Project)
         } else {
-            Action::Screens(screens::Cmd::Panel)
+            Action::Gallery(Command::ShowLogo)
         };
         let monitor = self.live_panel(idle, open, cx);
         self.columns("media-widths", side, center, monitor)
     }
 }
 
+impl Workspace {
+    /// Give a file its own framing, or let it follow the general one again.
+    pub fn own_frame(&mut self, hash: String, own: Option<Framing>, cx: &mut Context<Self>) {
+        let mut frames = self.gallery.frames.clone();
+        match own {
+            Some(frame) => frames.insert(hash, frame),
+            None => frames.remove(&hash),
+        };
+        self.reframe(self.gallery.framing, frames, cx)
+    }
+    /// Save the framings. What is being projected changes only if its own result does.
+    fn reframe(
+        &mut self,
+        general: Framing,
+        own: std::collections::BTreeMap<String, Framing>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let mut scene = self.base_scene();
+        let before = self.gallery.frame(scene.photo.as_deref());
+        if general != self.gallery.framing {
+            if let Err(e) = self.db.store("media_framing", &general) {
+                self.notice = e;
+                return;
+            }
+            self.gallery.framing = general;
+        }
+        if own != self.gallery.frames {
+            if let Err(e) = self.db.store("media_frames", &own) {
+                self.notice = e;
+                return;
+            }
+            self.gallery.frames = own;
+        }
+        let Some(path) = scene.photo.clone().filter(|_| self.output.is_some()) else {
+            return;
+        };
+        if self.gallery.frame(Some(&path)) == before {
+            return;
+        }
+        if lumina::clips::video(&path) && !self.queue.done {
+            // Continue from the same moment with the other framing.
+            let mut items = self.gallery.items.iter();
+            let total = items.find(|v| v.path == path).map_or(0, |v| v.duration);
+            scene.offset_ms = self.elapsed(total);
+            self.queue.frames = 0;
+            self.queue.serial += 1;
+            scene.token = self.queue.serial;
+        }
+        self.send_scene(scene, cx);
+    }
+}
 impl Gallery {
     pub fn frame(&self, path: Option<&std::path::Path>) -> Framing {
-        // A logo takes the whole screen unless another framing was chosen for it.
-        let usual = if path.is_some_and(|p| self.is_logo(p)) {
+        let Some(path) = path else {
+            return self.framing;
+        };
+        self.own(path).unwrap_or_else(|| self.usual_frame(path))
+    }
+    /// What a file uses without a framing of its own. A logo takes the whole screen.
+    pub fn usual_frame(&self, path: &std::path::Path) -> Framing {
+        if self.is_logo(path) {
             Framing::Fill
         } else {
-            Framing::default()
-        };
-        path.and_then(|p| self.items.iter().find(|v| v.path == p))
-            .and_then(|v| self.frames.get(&v.hash))
-            .copied()
-            .unwrap_or(usual)
+            self.framing
+        }
+    }
+    /// The framing that a video or the logo has for itself.
+    pub fn own(&self, path: &std::path::Path) -> Option<Framing> {
+        if self.frames.is_empty() || !lumina::clips::video(path) && !self.is_logo(path) {
+            return None;
+        }
+        let item = self.items.iter().find(|v| v.path == path)?;
+        self.frames.get(&item.hash).copied()
     }
     pub fn cut(&self, path: Option<&std::path::Path>) -> Cut {
         if self.cuts.is_empty() {
@@ -1011,6 +1179,68 @@ impl Gallery {
 }
 
 impl Workspace {
+    pub fn is_background(&self, path: &std::path::Path) -> bool {
+        self.gallery.background.as_deref() == Some(path)
+    }
+    /// Drop an element of the library and, if it was the last copy, what is known about it.
+    pub fn forget_file(&mut self, i: usize, cx: &mut Context<Self>) {
+        let item = self.gallery.items.remove(i);
+        let g = &mut self.gallery;
+        g.selected = None;
+        if g.folder
+            .as_ref()
+            .is_some_and(|f| !g.items.iter().any(|v| &v.folder == f))
+        {
+            g.folder = None;
+        }
+        if g.items.iter().any(|v| v.hash == item.hash) {
+            return;
+        }
+        if g.background.as_ref() == Some(&item.path) {
+            g.background = g.art.first().map(|v| v.0.clone());
+        }
+        let hash = &item.hash;
+        let had = g.favorites.len() + g.recent.len() + g.frames.len() + g.cuts.len();
+        g.favorites.retain(|h| h != hash);
+        g.recent.retain(|h| h != hash);
+        g.frames.remove(hash);
+        g.cuts.remove(hash);
+        if had != g.favorites.len() + g.recent.len() + g.frames.len() + g.cuts.len() {
+            for result in [
+                self.db.store("media_favorites", &g.favorites),
+                self.db.store("media_recent", &g.recent),
+                self.db.store("media_frames", &g.frames),
+                self.db.store("media_cuts", &g.cuts),
+            ] {
+                if let Err(e) = result {
+                    self.notice = e;
+                }
+            }
+        }
+        if g.logo.as_ref() == Some(hash) {
+            self.keep_logo(None);
+        }
+        self.forget_clip(&item.hash);
+        self.forget_entry(&crate::service::Entry::Media(item.hash.clone()));
+        let (root, hash) = (self.gallery.root.clone(), item.hash);
+        cx.spawn(async move |_, cx| {
+            // Windows keeps a file while a preview is still closing it.
+            for _ in 0..20 {
+                let (root, hash) = (root.clone(), hash.clone());
+                let done = cx
+                    .background_executor()
+                    .spawn(async move { Media::open(&root)?.purge(&hash) })
+                    .await;
+                if done.is_ok() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+            }
+        })
+        .detach();
+    }
     fn keep_logo(&mut self, logo: Option<String>) {
         match self.db.store("logo", &logo) {
             Ok(()) => self.gallery.logo = logo,
@@ -1107,7 +1337,9 @@ impl Workspace {
     }
     pub fn backgrounds(&self, cx: &mut Context<Self>) -> Div {
         let g = &self.gallery;
-        let q = g.bg_query.read(cx).value().to_lowercase();
+        let query = g.bg_query.read(cx).value().trim().to_owned();
+        let q = catalog::searchable(&query);
+        let everywhere = !q.is_empty();
         let mut folders = col().gap_0().flex_1().id("bg-folders").overflow_y_scroll();
         for (id, name, on, cmd) in [
             (
@@ -1129,7 +1361,7 @@ impl Workspace {
                 Command::Builtin(true),
             ),
         ] {
-            if !name.to_lowercase().contains(&q) || (g.art.is_empty() && id != "bg-all") {
+            if !has_words(name, &q) || (g.art.is_empty() && id != "bg-all") {
                 continue;
             }
             folders = folders.child(self.entry(
@@ -1143,9 +1375,7 @@ impl Workspace {
             ));
         }
         for (i, item) in g.items.iter().enumerate() {
-            if (i > 0 && g.items[i - 1].folder == item.folder)
-                || !item.folder.to_lowercase().contains(&q)
-            {
+            if (i > 0 && g.items[i - 1].folder == item.folder) || !has_words(&item.folder, &q) {
                 continue;
             }
             folders = folders.child(self.entry(
@@ -1160,63 +1390,82 @@ impl Workspace {
         }
         const GAP: f32 = 6.;
         let size = fit(g.bg_width.get(), g.bg_size.read(cx).value().start(), GAP);
-        let mut grid = div()
-            .id("backgrounds")
-            .size_full()
-            .flex()
-            .flex_wrap()
-            .content_start()
-            .gap(px(GAP))
-            .overflow_y_scroll();
+        g.bg_thumbs.update(cx, |t, _| t.begin());
+        g.bg_top
+            .follow((&q, &g.bg_folder, g.builtins, g.videos_only), &g.bg_scroll);
         // Built-in scenes first, then the personal library.
         let art = g.art.iter().enumerate().filter_map(|(i, (path, thumb))| {
             let video = lumina::clips::video(path);
-            (g.bg_folder.is_none() && g.builtins.is_none_or(|v| v == video)).then_some((
-                Command::Landscape(i),
-                path,
-                thumb,
-                video.then_some(8000),
-            ))
+            let here = if everywhere {
+                has_words(if video { "Abstractos" } else { "Montañas" }, &q)
+            } else {
+                g.bg_folder.is_none() && g.builtins.is_none_or(|v| v == video)
+            };
+            here.then_some((Command::Landscape(i), path, thumb, video.then_some(8000)))
         });
         let own = g.items.iter().enumerate().filter_map(|(i, item)| {
-            (g.builtins.is_none() && g.bg_folder.as_ref().is_none_or(|f| f == &item.folder))
-                .then_some((
-                    Command::Background(i),
-                    &item.path,
-                    &item.thumb,
-                    lumina::clips::video(&item.path).then(|| g.length(item)),
-                ))
+            let here = if everywhere {
+                found(item, &q)
+            } else {
+                g.builtins.is_none() && g.bg_folder.as_ref().is_none_or(|f| f == &item.folder)
+            };
+            here.then_some((
+                Command::Background(i),
+                &item.path,
+                &item.thumb,
+                lumina::clips::video(&item.path).then(|| g.length(item)),
+            ))
         });
-        let mut total = 0usize;
-        for (cmd, path, thumb, motion) in art.chain(own) {
-            if g.videos_only && motion.is_none() {
-                continue;
-            }
-            total += 1;
-            grid = grid.child(
+        let shown: Vec<_> = art
+            .chain(own)
+            .filter(|(.., motion)| !g.videos_only || motion.is_some())
+            .map(|(cmd, path, thumb, motion)| {
+                (
+                    cmd,
+                    g.background.as_ref() == Some(path),
+                    thumb.clone(),
+                    motion,
+                )
+            })
+            .collect();
+        let total = shown.len();
+        let grid = tiles(
+            "backgrounds",
+            total,
+            thumbs::columns(g.bg_width.get(), size, GAP),
+            GAP,
+            move |this, n, cx| {
+                let (cmd, on, thumb, motion) = &shown[n];
+                let cmd = *cmd;
                 div()
-                    .id(("background", total))
+                    .id(("background", n))
                     .relative()
                     .w(px(size))
                     .h(px(size * 0.5625))
                     .rounded_md()
                     .overflow_hidden()
                     .border_2()
-                    .border_color(rgb(if g.background.as_ref() == Some(path) {
-                        ACCENT
-                    } else {
-                        EDGE
-                    }))
+                    .border_color(rgb(if *on { ACCENT } else { EDGE }))
                     .cursor_pointer()
                     .hover(|e| e.border_color(rgb(ACCENT)))
-                    .child(img(thumb.clone()).size_full().object_fit(ObjectFit::Cover))
-                    .when_some(motion, |el, ms| el.child(time_badge(ms)))
+                    .child(
+                        img(thumb.clone())
+                            .image_cache(&this.gallery.bg_thumbs)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .when_some(*motion, |el, ms| el.child(time_badge(ms)))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.act(Action::Gallery(cmd), w, cx)),
-                    ),
-            );
-        }
+                    )
+                    .into_any_element()
+            },
+            cx,
+        )
+        .track_scroll(g.bg_scroll.clone())
+        .size_full();
         let name = match (g.builtins, &g.bg_folder) {
+            _ if everywhere => format!("Resultados de «{query}»"),
             (Some(false), _) => "Montañas".to_owned(),
             (Some(true), _) => "Abstractos".to_owned(),
             (_, Some(name)) => name.clone(),
@@ -1282,7 +1531,7 @@ impl Workspace {
                             .bg(rgb(BG)),
                         ),
                 )
-                .child(finder(&g.bg_query))
+                .child(finder(&g.bg_query).cleanable(true))
                 .child(folders),
             header,
             div()
@@ -1293,6 +1542,17 @@ impl Workspace {
                 .child(grid),
         )
     }
+}
+/// Every word asked, already prepared by `searchable`, in any order.
+fn has_words(text: &str, asked: &str) -> bool {
+    asked.is_empty() || {
+        let text = catalog::searchable(text);
+        asked.split(' ').all(|word| text.contains(word))
+    }
+}
+/// A file answers by its name and by the folder that keeps it.
+fn found(item: &Item, asked: &str) -> bool {
+    asked.is_empty() || has_words(&format!("{} {}", item.folder, item.name), asked)
 }
 /// Bottom area shared by backgrounds and playlists.
 pub fn shelf(side: Div, header: Div, content: Div) -> Div {
@@ -1362,7 +1622,7 @@ impl Workspace {
             if video {
                 menu = menu
                     .item(item(
-                        "Editar recorte y portada…",
+                        "Ajustar video…",
                         vec![Action::Gallery(Command::Trim(i))],
                     ))
                     .separator();
@@ -1411,6 +1671,11 @@ impl Workspace {
                 menu = menu.separator().item(item(
                     "Quitar de la lista",
                     vec![Action::Queue(queue::Cmd::Remove(n))],
+                ));
+            } else {
+                menu = menu.separator().item(item(
+                    "Eliminar…",
+                    vec![Action::Remove(remove::Cmd::AskFile(i))],
                 ));
             }
             menu

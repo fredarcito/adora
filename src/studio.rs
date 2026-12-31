@@ -1,6 +1,7 @@
 use super::*;
 use crate::controls::palette;
 use crate::interface::{level, level_field};
+use gpui_component::menu::ContextMenuExt;
 use gpui_component::{
     color_picker::ColorPickerState,
     input::InputEvent,
@@ -67,7 +68,7 @@ pub enum Cmd {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Draft {
-    id: i64,
+    pub id: i64,
     name: String,
     artist: String,
     lyrics: String,
@@ -80,6 +81,11 @@ pub struct Draft {
 }
 type Snapshot = (Vec<Slide>, usize);
 pub struct Studio {
+    /// Position of the song list.
+    pub scroll: UniformListScrollHandle,
+    top: thumbs::Top,
+    /// Last search and its songs. Scrolling does not read every lyric again.
+    found: std::cell::RefCell<(u64, Vec<usize>)>,
     /// Tab of the first wizard step. Search, paste or import.
     pub origin: usize,
     pub naming: bool,
@@ -275,6 +281,9 @@ impl Studio {
         }
         Self {
             origin: 1,
+            scroll: Default::default(),
+            top: Default::default(),
+            found: Default::default(),
             naming: false,
             move_to,
             design: false,
@@ -1304,6 +1313,28 @@ impl Workspace {
         }
     }
     /// Typing searches everything. Folders and filters only apply without a query.
+    fn found_songs(&self, q: &str) -> Vec<usize> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if q.is_empty() {
+            return self.library_hits(q);
+        }
+        // Saving a song gives it new texts, which changes these addresses.
+        let mut key = DefaultHasher::new();
+        q.hash(&mut key);
+        for s in &self.songs {
+            (s.id, &s.title, &s.artist, &s.info.folder, &s.info.tags).hash(&mut key);
+            (s.original.as_ptr() as usize, s.original.len()).hash(&mut key);
+            for slide in &s.slides {
+                (slide.text.as_ptr() as usize, slide.text.len()).hash(&mut key);
+            }
+        }
+        let key = key.finish();
+        let mut found = self.studio.found.borrow_mut();
+        if found.0 != key {
+            *found = (key, self.library_hits(q));
+        }
+        found.1.clone()
+    }
     pub fn library_hits(&self, q: &str) -> Vec<usize> {
         let st = &self.studio;
         let mut hits: Vec<_> = self
@@ -1330,6 +1361,50 @@ impl Workspace {
             hits.sort_by_key(|(_, s)| std::cmp::Reverse(s.info.used));
         }
         hits.into_iter().map(|(i, _)| i).collect()
+    }
+    fn song_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.songs[i];
+        let favorite = s.info.favorite;
+        let row = self
+            .entry(
+                ("song", i),
+                if s.info.presentation { "deck" } else { "songs" },
+                0xf3f5fb,
+                s.title.clone(),
+                self.selected == Some(i),
+                Action::Open(i),
+                cx,
+            )
+            .group("song-row")
+            .on_drag(
+                SongDrag {
+                    id: s.id,
+                    title: s.title.clone(),
+                },
+                |d, _, _, cx| cx.new(|_| d.clone()),
+            )
+            .child(
+                div()
+                    .id(("fav", i))
+                    .when(!favorite, |el| {
+                        el.invisible().group_hover("song-row", |el| el.visible())
+                    })
+                    .child(
+                        icon(if favorite { "star-on" } else { "star" })
+                            .size(px(12.))
+                            .text_color(rgb(if favorite { 0xffd16d } else { MUTED })),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.act(Action::Studio(Cmd::Favorite(i)), w, cx)
+                    })),
+            );
+        // Each menu keeps its state under the name of its own wrapper.
+        div()
+            .id(("song-menu", s.id as usize))
+            .w_full()
+            .child(row.context_menu(self.song_menu(i, cx)))
+            .into_any_element()
     }
     pub fn library_view(&self, cx: &mut Context<Self>) -> Div {
         if self.services.side {
@@ -1369,9 +1444,10 @@ impl Workspace {
                 .child(chevron()),
             );
         }
-        let mut list = col().flex_1().gap_0().id("library").overflow_y_scroll();
+        let mut list = col().flex_1().min_h_0().gap_0();
         let q = q.trim().to_owned();
-        let songs = self.library_hits(&q);
+        let songs = self.found_songs(&q);
+        st.top.follow((&q, &st.in_folder, st.filter), &st.scroll);
         if !q.is_empty() {
             list = list.child(
                 muted(match songs.len() {
@@ -1400,45 +1476,19 @@ impl Workspace {
                 .py(px(5.)),
             );
         }
-        for i in songs {
-            let s = &self.songs[i];
-            let favorite = s.info.favorite;
-            list = list.child(
-                self.entry(
-                    ("song", i),
-                    if s.info.presentation { "deck" } else { "songs" },
-                    0xf3f5fb,
-                    s.title.clone(),
-                    self.selected == Some(i),
-                    Action::Open(i),
-                    cx,
-                )
-                .group("song-row")
-                .on_drag(
-                    SongDrag {
-                        id: s.id,
-                        title: s.title.clone(),
-                    },
-                    |d, _, _, cx| cx.new(|_| d.clone()),
-                )
-                .child(
-                    div()
-                        .id(("fav", i))
-                        .when(!favorite, |el| {
-                            el.invisible().group_hover("song-row", |el| el.visible())
-                        })
-                        .child(
-                            icon(if favorite { "star-on" } else { "star" })
-                                .size(px(12.))
-                                .text_color(rgb(if favorite { 0xffd16d } else { MUTED })),
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.act(Action::Studio(Cmd::Favorite(i)), w, cx)
-                        })),
-                ),
-            );
-        }
+        let count = songs.len();
+        let list = list.child(
+            thumbs::tiles(
+                "library",
+                count,
+                1,
+                0.,
+                move |this, n, cx| this.song_row(songs[n], cx),
+                cx,
+            )
+            .track_scroll(st.scroll.clone())
+            .flex_1(),
+        );
         let mut filters = col().flex_none().gap_0();
         for (n, symbol, label) in [
             (0, "songs", "Todos los cantos"),
@@ -1546,24 +1596,18 @@ impl Workspace {
                 )
             })
             .child(
-                row()
-                    .flex_none()
-                    .child(
-                        self.tool("new", "plus", "Nuevo", false, Action::CreateFrom(1), cx)
-                            .flex_1()
-                            .py(px(5.)),
-                    )
-                    .child(
-                        self.tool(
-                            "new-ai",
-                            "spark",
-                            "Crear con IA",
-                            true,
-                            Action::CreateFrom(0),
-                            cx,
-                        )
-                        .py(px(5.)),
-                    ),
+                // Searching, writing and importing are tabs of the same window.
+                self.tool(
+                    "new",
+                    "spark",
+                    "Nuevo canto",
+                    true,
+                    Action::CreateFrom(0),
+                    cx,
+                )
+                .flex_none()
+                .py(px(5.))
+                .justify_center(),
             )
     }
     pub fn styled(&self, s: &Slide, scale: f32, monitor: bool) -> Div {

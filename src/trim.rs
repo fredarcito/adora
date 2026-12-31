@@ -1,4 +1,4 @@
-//! Window to choose where a video starts and ends, and its cover. The file is never modified.
+//! Window to choose where a video starts and ends, its cover and its own framing. The file is never modified.
 use super::*;
 use crate::playback::{Loop, still};
 use crate::projector::{Cut, Framing};
@@ -27,6 +27,9 @@ pub struct Trimmer {
     /// Moment shown in the preview.
     at: u64,
     grip: Option<Grip>,
+    /// Framing of this video alone. Without it, the general one.
+    own: Option<Framing>,
+    usual: Framing,
     /// Moment chosen as the cover. It is saved with the rest.
     cover: Option<u64>,
     playing: bool,
@@ -60,7 +63,13 @@ fn moved(cut: Cut, total: u64, grip: Grip, ms: u64) -> Cut {
     }
 }
 impl Trimmer {
-    pub fn open(item: &Item, cut: Cut, cx: &mut Context<Workspace>) -> Entity<Self> {
+    pub fn open(
+        item: &Item,
+        cut: Cut,
+        own: Option<Framing>,
+        usual: Framing,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
         let workspace = cx.entity().downgrade();
         let item = item.clone();
         cx.new(|cx| {
@@ -73,6 +82,8 @@ impl Trimmer {
                 cut,
                 at: cut.from,
                 grip: None,
+                own,
+                usual,
                 cover: None,
                 playing: false,
                 epoch: 0,
@@ -127,12 +138,15 @@ impl Trimmer {
         self.looking = true;
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((path, at)) = this.update(cx, |this, _| (this.path.clone(), this.at)) else {
+                let now = |this: &Self| (this.at, this.frame());
+                let Ok((path, (at, frame))) =
+                    this.update(cx, |this, _| (this.path.clone(), now(this)))
+                else {
                     return;
                 };
                 let data = cx
                     .background_executor()
-                    .spawn(async move { still(&path, at, Framing::Whole, SIZE) })
+                    .spawn(async move { still(&path, at, frame, SIZE) })
                     .await;
                 let again = this.update(cx, |this, cx| {
                     if !this.playing
@@ -140,7 +154,7 @@ impl Trimmer {
                     {
                         this.show(data, cx);
                     }
-                    let again = !this.playing && this.at != at;
+                    let again = !this.playing && now(this) != (at, frame);
                     this.looking = again;
                     again
                 });
@@ -150,6 +164,21 @@ impl Trimmer {
             }
         })
         .detach();
+    }
+    /// The picture is shown as it will be projected.
+    fn frame(&self) -> Framing {
+        self.own.unwrap_or(self.usual)
+    }
+    fn set_own(&mut self, own: Option<Framing>, cx: &mut Context<Self>) {
+        let playing = self.playing;
+        self.stop();
+        self.own = own;
+        if playing {
+            self.play(cx)
+        } else {
+            self.look(cx)
+        }
+        cx.notify()
     }
     fn stop(&mut self) {
         self.playing = false;
@@ -169,10 +198,11 @@ impl Trimmer {
         }
         self.playing = true;
         let (epoch, start, path) = (self.epoch, self.at, self.path.clone());
+        let frame = self.frame();
         // Past the end mark the rest of the file can still be reviewed.
         let to = if start < end { self.cut.to } else { 0 };
         cx.spawn(async move |this, cx| {
-            let video = Loop::once(&path, Cut { from: start, to }, SIZE);
+            let video = Loop::once(&path, frame, Cut { from: start, to }, SIZE);
             let mut shown = 0u64;
             loop {
                 cx.background_executor().timer(Loop::INTERVAL).await;
@@ -266,10 +296,11 @@ impl Trimmer {
         });
     }
     fn save(&mut self, cx: &mut Context<Self>) {
-        let (hash, cut) = (self.hash.clone(), self.cut);
-        let _ = self
-            .workspace
-            .update(cx, |this, cx| this.save_cut(hash, cut, cx));
+        let (hash, cut, own) = (self.hash.clone(), self.cut, self.own);
+        let _ = self.workspace.update(cx, |this, cx| {
+            this.save_cut(hash.clone(), cut, cx);
+            this.own_frame(hash, own, cx)
+        });
         if let Some(ms) = self.cover {
             let (hash, path) = (self.hash.clone(), self.path.clone());
             let _ = self
@@ -316,35 +347,113 @@ impl Trimmer {
             _ => self.cut.from,
         };
         let step = |id, label, to: u64, cx: &mut Context<Self>| {
-            self.button(id, label, false, cx, move |this, cx| {
-                this.place(grip, to, cx)
-            })
-            .w(px(34.))
-            .px_0()
+            self.quiet(id, label, cx, move |this, cx| this.place(grip, to, cx))
+                .w(px(30.))
+                .text_size(px(16.))
         };
-        row()
-            .flex_none()
-            .gap(px(6.))
-            .child(div().text_size(px(13.)).child(name))
+        let time = Self::group()
             .child(step(back, "−", ms.saturating_sub(100), cx))
             .child(
                 div()
-                    .w(px(72.))
+                    .w(px(78.))
                     .text_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(precise(ms)),
             )
-            .child(step(forth, "+", ms + 100, cx))
+            .child(step(forth, "+", ms + 100, cx));
+        let mark = self
+            .quiet(here, "Marcar aquí", cx, move |this, cx| {
+                let playing = this.playing && grip == Grip::From;
+                this.place(grip, this.at, cx);
+                if playing {
+                    this.play(cx)
+                }
+            })
+            .px_2()
+            .text_color(rgb(ACCENT));
+        let name = div().text_size(px(13.)).text_color(rgb(MUTED)).child(name);
+        // Each end mirrors the other, next to its side of the time line.
+        let line = row().flex_none().gap(px(10.));
+        if grip == Grip::To {
+            line.child(mark).child(name).child(time)
+        } else {
+            line.child(name).child(time).child(mark)
+        }
+    }
+    /// A single frame around controls that belong together.
+    fn group() -> Div {
+        row()
+            .flex_none()
+            .h(px(34.))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(EDGE))
+            .bg(rgb(0x080d17))
+    }
+    /// A button without a frame, for what is secondary.
+    fn quiet(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|el| el.opacity(0.75))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
+    }
+    fn framing(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.own.is_some();
+        let choice = [Framing::Whole, Framing::Fill, Framing::Stretch]
+            .into_iter()
+            .zip(["own-whole", "own-fill", "own-stretch"])
+            .map(|(frame, id)| {
+                let chosen = self.own == Some(frame);
+                self.quiet(id, frame.name(), cx, move |this, cx| {
+                    this.set_own(Some(frame), cx)
+                })
+                .w(px(76.))
+                .when(chosen, |el| el.bg(rgb(BLUE)))
+                .when(!chosen, |el| el.text_color(rgb(0xb4c0d6)))
+            })
+            .collect::<Vec<_>>();
+        row()
+            .flex_none()
+            .h(px(34.))
             .child(
-                self.button(here, "Marcar aquí", false, cx, move |this, cx| {
-                    let playing = this.playing && grip == Grip::From;
-                    this.place(grip, this.at, cx);
-                    if playing {
-                        this.play(cx)
-                    }
-                }),
+                row()
+                    .id("own-check")
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .child(crate::interface::check_box(on))
+                    .child("Encuadre propio para este video")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let own = this.own.is_none().then_some(this.usual);
+                        this.set_own(own, cx)
+                    })),
             )
+            .map(|el| {
+                if on {
+                    el.child(Self::group().children(choice))
+                } else {
+                    el.child(muted(format!("Usa el general: {}", self.usual.name())).flex_none())
+                }
+            })
     }
     fn timeline(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let part = |ms: u64| relative(ms as f32 / self.total.max(1) as f32);
@@ -437,7 +546,7 @@ impl Render for Trimmer {
         let view = w.viewport_size();
         let (vw, vh) = (f32::from(view.width), f32::from(view.height));
         // Everything but the picture takes a fixed height.
-        let high = (vh - 330.).clamp(140., 520.);
+        let high = (vh - 420.).clamp(140., 520.);
         let width = (vw - 60.).min(900.);
         let length = self.cut.end(self.total).saturating_sub(self.cut.from);
         let chosen = self.cover == Some(self.at);
@@ -448,7 +557,8 @@ impl Render for Trimmer {
             .flex_none()
             .rounded_md()
             .overflow_hidden()
-            .bg(rgb(0))
+            // Not black, so the bars of the picture can be told from the window.
+            .bg(rgb(0x141b2b))
             .children(self.image.clone())
             .when(self.image.is_none() && self.looking, |el| {
                 el.flex()
@@ -491,8 +601,8 @@ impl Render for Trimmer {
             // Without its own barrier, the marks keep hearing the pointer.
             .id("trim-panel")
             .w(px(width))
-            .p(px(20.))
-            .gap(px(16.))
+            .p(px(24.))
+            .gap(px(18.))
             .rounded_xl()
             .border_1()
             .border_color(rgb(0x3a465e))
@@ -503,7 +613,7 @@ impl Render for Trimmer {
                     .flex_none()
                     .gap_3()
                     .child(
-                        title("Recorte y portada")
+                        title("Ajustar video")
                             .text_size(px(19.))
                             .line_height(px(24.))
                             .flex_none(),
@@ -543,10 +653,14 @@ impl Render for Trimmer {
                         cx,
                     )),
             )
+            .child(self.framing(cx))
             .child(
                 row()
                     .flex_none()
                     .gap(px(8.))
+                    .pt(px(16.))
+                    .border_t_1()
+                    .border_color(rgb(EDGE))
                     .child(
                         muted("El archivo original no cambia. La vista previa no tiene sonido.")
                             .flex_1()
@@ -554,21 +668,19 @@ impl Render for Trimmer {
                             .truncate(),
                     )
                     .when(self.cut != Cut::default(), |el| {
-                        el.child(self.button(
-                            "trim-clear",
-                            "Quitar recorte",
-                            false,
-                            cx,
-                            |this, cx| {
+                        el.child(
+                            self.quiet("trim-clear", "Quitar recorte", cx, |this, cx| {
                                 this.cut = Cut::default();
                                 this.place(Grip::Head, 0, cx)
-                            },
-                        ))
+                            })
+                            .h(px(34.))
+                            .px(px(14.)),
+                        )
                     })
                     .child(
-                        self.button("trim-cancel", "Cancelar", false, cx, |this, cx| {
-                            this.close(cx)
-                        }),
+                        self.quiet("trim-cancel", "Cancelar", cx, |this, cx| this.close(cx))
+                            .h(px(34.))
+                            .px(px(14.)),
                     )
                     .child(self.button("trim-save", "Guardar", true, cx, |this, cx| this.save(cx))),
             );

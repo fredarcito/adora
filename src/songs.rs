@@ -400,6 +400,12 @@ impl Library {
             Ok(s.id)
         }
     }
+    pub fn remove_song(&self, id: i64) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM songs WHERE id=?", [id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     pub fn all(&self) -> Result<Vec<Song>, String> {
         let mut query = self
             .0

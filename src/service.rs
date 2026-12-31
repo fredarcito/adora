@@ -11,7 +11,7 @@ use lumina::catalog::normalized;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-enum Entry {
+pub enum Entry {
     Song(i64),
     Media(String),
     Verse(usize),
@@ -319,6 +319,22 @@ impl Workspace {
     pub fn in_service(&self, id: i64) -> bool {
         let song = Entry::Song(id);
         self.services.plans.plan().entries.contains(&song)
+    }
+    /// How many services have this element.
+    pub fn services_with(&self, entry: &Entry) -> usize {
+        let plans = self.services.plans.items.iter();
+        plans.filter(|p| p.entries.contains(entry)).count()
+    }
+    pub fn forget_entry(&mut self, entry: &Entry) {
+        if self.services_with(entry) == 0 {
+            return;
+        }
+        let mut plans = self.services.plans.clone();
+        for plan in &mut plans.items {
+            plan.entries.retain(|v| v != entry);
+        }
+        self.services.at = None;
+        self.commit_plans(plans);
     }
     fn commit_plans(&mut self, plans: Plans) {
         if let Err(e) = self.db.store("services", &plans) {
@@ -1134,7 +1150,15 @@ impl Workspace {
         let q = normalized(&service.query.read(cx).value());
         let mut sources = Vec::new();
         if !q.is_empty() {
-            sources.extend(self.reader.bible.search(&q).into_iter().map(Entry::Verse));
+            sources.extend(
+                self.reader
+                    .bible
+                    .search(&q)
+                    .into_iter()
+                    // Leaves room for the songs and files that follow.
+                    .take(60)
+                    .map(Entry::Verse),
+            );
         }
         sources.extend(
             self.songs

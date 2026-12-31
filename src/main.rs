@@ -18,11 +18,13 @@ mod projector;
 mod provider;
 mod queue;
 mod reader;
+mod remove;
 #[cfg(debug_assertions)]
 mod review;
 mod screens;
 mod service;
 mod studio;
+mod thumbs;
 mod topic;
 mod trim;
 mod video;
@@ -118,11 +120,14 @@ enum Page {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    Remove(remove::Cmd),
     Menu,
     Monitor(usize),
     Step(bool),
     Freeze,
     /// Play or hold videos in the operator preview.
+    /// Pause or play the file chosen in Multimedia, before projecting it.
+    HoldPreview,
     Moving,
     LayerEye(u8),
     Backgrounds,
@@ -236,12 +241,17 @@ struct Trailer {
     on: bool,
     wanted: Option<(std::path::PathBuf, projector::Framing, projector::Cut)>,
     image: Option<Entity<LiveImage>>,
+    /// The file chosen in Multimedia, stopped or started by hand.
+    held: bool,
+    asked: bool,
     /// True only while the panel is being built, so thumbnails stay still.
     inside: std::cell::Cell<bool>,
     epoch: usize,
 }
 struct Workspace {
     trimmer: Option<Entity<trim::Trimmer>>,
+    /// What is about to be deleted, while it is being asked.
+    removing: Option<remove::Target>,
     trailer: Trailer,
     panes: [Entity<Pane>; 3],
     timer: interface::Timer,
@@ -414,13 +424,20 @@ impl Workspace {
             services: service::Services::new(&db, w, cx),
             studio: studio::Studio::new(&db, &root, w, cx),
             screens: screens::Screens::new(&db, w, cx),
-            queue: queue::Queue::new(media, lists, w, cx),
+            queue: queue::Queue::new(
+                media,
+                lists,
+                db.setting("playlist-rows").ok().flatten().unwrap_or(false),
+                w,
+                cx,
+            ),
             tile_size,
             fades,
             gallery: gallery::Gallery::new(&db, root, items, w, cx),
             reader: reader::Reader::new(&db, w, cx),
             output: None,
             trimmer: None,
+            removing: None,
             generation: 0,
             db,
             section: None,
@@ -747,6 +764,7 @@ impl Workspace {
         match a {
             Action::Provider(cmd) => self.provider_action(cmd, w, cx),
             Action::Topic(cmd) => self.topic_action(cmd, w, cx),
+            Action::Remove(cmd) => self.remove_action(cmd, cx),
             Action::Service(cmd) => self.service_action(cmd, w, cx),
             Action::Layer(cmd) => self.layer_action(cmd, cx),
             Action::Studio(cmd) => self.studio_action(cmd, w, cx),
@@ -774,6 +792,15 @@ impl Workspace {
             Action::CreateFrom(tab) => {
                 self.act(Action::Create, w, cx);
                 self.studio.origin = tab;
+                if tab == 0 {
+                    // Ready to type, without another click.
+                    self.studio.query.update(cx, |q, cx| q.focus(w, cx))
+                }
+            }
+            Action::HoldPreview => {
+                let t = &mut self.trailer;
+                t.held = (t.on || t.asked) && !t.held;
+                t.asked |= !t.held;
             }
             Action::Moving => {
                 let on = !self.trailer.on;
@@ -1126,15 +1153,13 @@ impl Workspace {
         let (path, fill) = match self.page {
             Page::Media => match g.selected.and_then(|i| g.items.get(i)) {
                 Some(item) => (&item.path, g.frame(Some(&item.path))),
-                None => (g.background.as_ref()?, projector::Framing::Fill),
+                None => return self.moving_logo(),
             },
             Page::Bible => (g.background.as_ref()?, projector::Framing::Fill),
             Page::Home => {
                 // A slide with its own color hides the background.
                 let Some(i) = self.selected else {
-                    // The panel shows the logo, which may be a video.
-                    let logo = &g.items.get(g.logo_index()?)?.path;
-                    return lumina::clips::video(logo).then(|| (logo.clone(), g.frame(Some(logo))));
+                    return self.moving_logo();
                 };
                 if let Some(slide) = self.songs[i].slides.get(self.idx)
                     && slide.style.background.is_some()
@@ -1147,11 +1172,21 @@ impl Workspace {
         };
         lumina::clips::video(path).then(|| (path.clone(), fill))
     }
+    /// With nothing chosen the panel shows the logo, which may be a video.
+    fn moving_logo(&self) -> Option<(std::path::PathBuf, projector::Framing)> {
+        let g = &self.gallery;
+        let logo = &g.items.get(g.logo_index()?)?.path;
+        lumina::clips::video(logo).then(|| (logo.clone(), g.frame(Some(logo))))
+    }
+    /// The panel has a file of Multimedia, with its own pause.
+    fn own_preview(&self) -> bool {
+        self.page == Page::Media && self.gallery.selected.is_some()
+    }
     /// Start, change or stop the moving preview to match what the panel shows.
     fn sync_trailer(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .trailer_source()
-            .filter(|_| self.trailer.on)
+            .filter(|_| self.trailer.on || self.trailer.asked && self.own_preview())
             .map(|(path, fill)| {
                 let cut = self.gallery.cut(Some(&path));
                 (path, fill, cut)
@@ -1186,8 +1221,11 @@ impl Workspace {
                     if !current(this) {
                         return false;
                     }
-                    // A covered window draws nothing. The decoder waits with it.
-                    if this.trailer.image.as_ref().is_some_and(|v| !v.read(cx).1) {
+                    // A covered window draws nothing. The decoder waits with it,
+                    // and with the pause.
+                    if this.trailer.held && this.own_preview()
+                        || this.trailer.image.as_ref().is_some_and(|v| !v.read(cx).1)
+                    {
                         return true;
                     }
                     // Without the video the still picture stays in place.
@@ -1499,6 +1537,16 @@ impl Workspace {
                         Action::Service(service::Cmd::Add),
                         cx,
                     ))
+                    .children(self.selected.map(|i| {
+                        self.symbol(
+                            "song-remove",
+                            "trash",
+                            "Eliminar de la biblioteca",
+                            false,
+                            Action::Remove(remove::Cmd::Ask(i)),
+                            cx,
+                        )
+                    }))
                     .child(spacer())
                     .when(!narrow, |el| el.child(sizer(&self.tile_size, 96.))),
             )
@@ -1574,6 +1622,7 @@ impl Render for Workspace {
                     .flatten(),
             )
             .children(self.trimmer.clone())
+            .children(self.remove_dialog(cx))
     }
 }
 

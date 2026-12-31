@@ -1,8 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release --locked --bin adora
+# Builds releases/Adora.dmg for Macs with Apple chips.
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+cargo build --release --offline --locked --bin adora
 bundle=target/release/Adora.app
+rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS"
 cp target/release/adora "$bundle/Contents/MacOS/Adora"
 helper="$bundle/Contents/MacOS/ffmpeg"
@@ -22,7 +25,7 @@ elif [ -f "$helper" ]; then
 else
     echo "Sin FFmpeg integrado. Se requiere ffmpeg en el PATH para video." >&2
 fi
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -32,12 +35,21 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Adora</string>
 <key>CFBundleIconFile</key><string>adora</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
-echo "$bundle"
+# A disk image with the usual "drag to Applications".
+stage=$(mktemp -d)
+ditto "$bundle" "$stage/Adora.app"
+ln -s /Applications "$stage/Applications"
+mkdir -p releases
+hdiutil create -quiet -ov -volname Adora -srcfolder "$stage" -format UDZO releases/Adora.dmg
+rm -rf "$stage"
+shasum -a 256 releases/Adora.dmg

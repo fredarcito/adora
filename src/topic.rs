@@ -39,6 +39,9 @@ pub struct Topic {
     stop: Option<Arc<AtomicBool>>,
 }
 impl Topic {
+    pub fn forget(&mut self, id: i64) {
+        self.found.retain(|m| m.id != id);
+    }
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let query = input("¿De qué trata la prédica?", 1, w, cx);
         cx.observe(&query, |_, _, cx| cx.notify()).detach();

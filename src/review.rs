@@ -58,6 +58,14 @@ fn parse(line: &str) -> Option<Action> {
         "scene" => Action::Gallery(gallery::Command::Landscape(i)),
         "text" => Action::Gallery(gallery::Command::Restore),
         "play" => Action::Queue(queue::Cmd::Play(i)),
+        "rows" => Action::Queue(queue::Cmd::Table(i > 0)),
+        "pick" => Action::Queue(queue::Cmd::Pick(i)),
+        "next-clip" => Action::Queue(queue::Cmd::Next(true)),
+        "hold" => Action::HoldPreview,
+        "unselect" => Action::Gallery(gallery::Command::Unselect),
+        "pictures" => Action::Studio(studio::Cmd::Images),
+        "mute" => Action::Queue(queue::Cmd::Mute),
+        "back" => Action::Gallery(gallery::Command::Background(i)),
         "queue-folder" => Action::Queue(queue::Cmd::Folder(i)),
         "screens" => Action::Screens(screens::Cmd::Panel),
         "house" => Action::Screens(screens::Cmd::PickHouse(n)),
@@ -86,6 +94,9 @@ fn parse(line: &str) -> Option<Action> {
         "case" => Action::Studio(studio::Cmd::Case(i as u8)),
         "full" => Action::Studio(studio::Cmd::Full),
         "filter" => Action::Studio(studio::Cmd::Filter(i)),
+        "remove" => Action::Remove(remove::Cmd::Ask(i)),
+        "remove-file" => Action::Remove(remove::Cmd::AskFile(i)),
+        "remove-yes" => Action::Remove(remove::Cmd::Confirm),
         "service" => Action::Service(service::Cmd::Side(i > 0)),
         "plan" => Action::Service(service::Cmd::Toggle),
         "add" => Action::Service(service::Cmd::Add),
@@ -131,6 +142,53 @@ fn scroll(
     }
     pane.update(cx, |_, cx| cx.notify());
     w.on_next_frame(move |w, cx| scroll(left - 1, total, pane, start, cpu, w, cx));
+}
+/// Moves a long collection one step per frame, as the wheel does.
+fn wheel(
+    left: u32,
+    total: u32,
+    list: UniformListScrollHandle,
+    step: f32,
+    start: std::time::Instant,
+    cpu: f64,
+    w: &mut Window,
+) {
+    if left == 0 {
+        println!(
+            "rueda · {:.1} ms por fotograma · {:.1} ms de procesador",
+            start.elapsed().as_secs_f64() * 1000. / total as f64,
+            (busy() - cpu) / total as f64
+        );
+        return;
+    }
+    let base = list.0.borrow().base_handle.clone();
+    let at = base.offset();
+    base.set_offset(point(at.x, at.y + px(step)));
+    w.refresh();
+    w.on_next_frame(move |w, _| wheel(left - 1, total, list, step, start, cpu, w));
+}
+/// The same for a collection whose rows have different heights.
+fn roll(
+    left: u32,
+    total: u32,
+    list: ListState,
+    step: Pixels,
+    start: std::time::Instant,
+    cpu: f64,
+    w: &mut Window,
+) {
+    if left == 0 {
+        println!(
+            "rueda · {:.1} ms por fotograma · {:.1} ms de procesador · fila {}",
+            start.elapsed().as_secs_f64() * 1000. / total as f64,
+            (busy() - cpu) / total as f64,
+            list.logical_scroll_top().item_ix
+        );
+        return;
+    }
+    list.scroll_by(step);
+    w.refresh();
+    w.on_next_frame(move |w, _| roll(left - 1, total, list, step, start, cpu, w));
 }
 /// Redraws the window for some frames and prints what each one costs.
 fn bench(left: u32, total: u32, start: std::time::Instant, cpu: f64, w: &mut Window) {
@@ -183,6 +241,8 @@ impl Workspace {
                         {
                             let input = match field {
                                 "library" => &this.search,
+                                "files" => &this.gallery.query,
+                                "backgrounds" => &this.gallery.bg_query,
                                 "verse" => &this.reader.search,
                                 "query" => &this.studio.query,
                                 "title" => &this.name,
@@ -214,6 +274,18 @@ impl Workspace {
                         } else if let Some(at) = line.strip_prefix("scroll ") {
                             let pane = this.panes[at.parse::<usize>().unwrap_or(0)].clone();
                             scroll(120, 120, pane, std::time::Instant::now(), busy(), w, cx);
+                        } else if let Some(v) = line.strip_prefix("wheel ") {
+                            let (list, step) = v.split_once(' ').unwrap_or((v, "-260"));
+                            let list = match list {
+                                "songs" => this.studio.scroll.clone(),
+                                _ => this.gallery.scroll.clone(),
+                            };
+                            let step = step.parse().unwrap_or(0.);
+                            wheel(120, 120, list, step, std::time::Instant::now(), busy(), w);
+                        } else if let Some(step) = line.strip_prefix("wheel-verses ") {
+                            let list = this.reader.matches.clone();
+                            let step = px(step.parse().unwrap_or(0.));
+                            roll(120, 120, list, step, std::time::Instant::now(), busy(), w);
                         } else if line == "bench" {
                             bench(120, 120, std::time::Instant::now(), busy(), w);
                         } else if line == "ask" {
