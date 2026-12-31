@@ -46,6 +46,41 @@ cargo run --locked
 
 The first build compiles every dependency and takes much longer than later ones. The FFmpeg script supports Apple silicon and 64-bit Windows; on Windows, use `python` if `python3` is not available. On other systems, install FFmpeg and make sure it is on your `PATH`.
 
+### Install with an AI agent
+
+Paste this prompt into a coding agent that can run commands on your computer:
+
+```text
+Set up the Adora desktop app from source on this computer and open it.
+
+Repository: https://github.com/fredarcito/adora
+
+1. Detect my operating system and processor. Adora is developed on macOS with
+   Apple silicon and also targets 64-bit Windows 10/11. If I have something
+   else, tell me it is untested before you continue.
+2. If the current folder is not already the repository, clone it into a new
+   "adora" folder. Do not overwrite an existing folder.
+3. Read README.md and AGENTS.md, and follow the rules in AGENTS.md.
+4. Check the requirements: Git, a recent stable Rust toolchain, Python 3, and
+   Xcode Command Line Tools on macOS or Visual Studio Build Tools with the C++
+   workload on Windows. Tell me what is missing and ask before installing it.
+5. Run "python3 scripts/ffmpeg.py" ("python" on Windows if needed) to download
+   FFmpeg. On an untested system, use an FFmpeg from the PATH instead.
+6. Run "cargo build --locked". The first build can take several minutes.
+7. Run "cargo test --locked", then "cargo run --locked -- --smoke-test". The
+   second one opens windows for a moment; leave them visible.
+8. Open the app with LUMINA_DATA set to the absolute path of target/dev-data
+   inside the repository, so that it uses a disposable library. Leave it open.
+
+Do not open or change any existing Adora or Lumina library, do not ask me for
+API keys, and do not change the source code to work around an error. If a step
+fails, show me the exact error, explain the cause and suggest a fix.
+
+When you finish, tell me which steps passed, which failed or were skipped, and
+the exact command to open Adora again, both with the disposable library and
+with my own.
+```
+
 ### Try it with a disposable library
 
 Use a separate data folder so that your real library is never touched:
