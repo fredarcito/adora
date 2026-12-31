@@ -22,8 +22,17 @@ The interface is currently in Spanish.
 | Platform | Status |
 |---|---|
 | macOS, Apple silicon | Main development platform |
-| Windows 10/11, 64-bit | Built from macOS and tried on a cloud PC; recent changes still need testing on Windows |
+| Windows 10/11, 64-bit | Built from macOS. An earlier build ran on a cloud PC; the current version and its installer still need testing on Windows |
 | macOS on Intel, Linux | Not tested |
+
+## Download
+
+Installers are on the [releases page](https://github.com/fredarcito/adora/releases). They include FFmpeg, so nothing else is needed.
+
+- **macOS, Apple silicon:** open `Adora.dmg` and drag Adora to Applications. The first time, macOS blocks it because it is not notarized; allow it in **System Settings > Privacy & Security > Open Anyway**.
+- **Windows 10/11, 64-bit:** run `Adora-Setup.exe`. It does not need administrator rights. Windows may show a SmartScreen warning because the file is not signed; choose **More info > Run anyway**.
+
+Only download Adora from that page.
 
 ## Getting started
 
