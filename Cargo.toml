@@ -2,7 +2,7 @@
 name = "lumina"
 # Lumina was the first name of the app. The program is Adora.
 default-run = "adora"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [[bin]]

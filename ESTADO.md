@@ -45,7 +45,7 @@ Actualizado el 30 de diciembre de 2026. Compara [LUMINA.md](LUMINA.md) con el c�
 - **Revisar el nombre Adora** antes de publicar nada: dominios, tiendas de apps, programas parecidos y marcas en los países previstos.
 - **Elegir licencia del repositorio** (github.com/fredarcito/adora, público): sin archivo de licencia, nadie más tiene permiso para usar el código.
 - **Video en 4K:** hoy los videos se proyectan en Full HD como máximo. Decidirlo solo según la pantalla y el equipo. Hace falta una pantalla 4K para comprobarlo.
-- **Instalador de Windows:** un solo `Adora-Setup.exe` que instala todo (con FFmpeg dentro), crea el acceso directo y el menú Inicio, conserva los datos al actualizar y se desinstala desde Windows. Los `.bat` y la carpeta de prueba son solo para desarrollo. Se hace cuando el usuario lo pida.
+- **Instalador de Windows:** creado el 30-12-2026, `releases/Adora-Setup.exe` (36 MB, versión 0.4.0) con `scripts/windows-setup.sh`. Lleva FFmpeg, crea accesos directos, conserva los datos y se desinstala desde Windows. **Falta instalarlo y abrirlo en un Windows real**, y también actualizar y desinstalar.
 - **Firma digital** para que Windows no muestre el aviso azul de SmartScreen. Tiene coste anual; por decidir.
 - **Consumo con fondo de video en Windows:** casi un núcleo entero (21,9 % de 4 núcleos virtuales, versión de desarrollo). Ya aligerado en el código y medido en Mac (40 % a 31 % de un núcleo); falta repetir la medida en Windows.
 - Un PC con Windows real y modesto, con proyector. Linux y Mac con Intel, sin comprobar.

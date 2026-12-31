@@ -1,0 +1,15 @@
+Adora
+
+FFmpeg (ffmpeg.exe)
+Adora usa FFmpeg como programa independiente para leer los videos.
+Version 7.1-essentials_build de www.gyan.dev, licencia GNU GPL version 3.
+Licencia: https://www.gnu.org/licenses/gpl-3.0.html
+Codigo fuente: https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
+Compilacion: https://www.gyan.dev/ffmpeg/builds/
+
+GPUI
+Copyright Zed Industries, licencia Apache 2.0, con cambios.
+Licencia: https://www.apache.org/licenses/LICENSE-2.0
+
+Biblia Reina-Valera 1909
+Dominio publico, distribuida por eBible.org.
