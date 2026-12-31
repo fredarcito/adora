@@ -1,8 +1,10 @@
+use crate::engine::{Attempt, Card, Engine};
 use async_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
-    process::Stdio,
+    process::{Child, ChildStdin, Stdio},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -172,44 +174,217 @@ pub struct Projector {
     pub scene: Scene,
     pub seq: u64,
     pub presented: u64,
+    chosen: Option<Card>,
+    status: Arc<Mutex<Status>>,
+}
+/// How the output process is drawing.
+#[derive(Default)]
+struct Status {
+    attempt: Attempt,
+    card: Option<Card>,
+    failed: bool,
+}
+/// The way that drew the last time and the card chosen then, so that a new output does
+/// not repeat the failures.
+static GOOD: Mutex<Option<(Option<Card>, Attempt)>> = Mutex::new(None);
+/// Continue with what worked before closing the app.
+pub fn remember(attempt: Attempt) {
+    *GOOD.lock().unwrap() = Some((None, attempt));
+}
+/// Start of the line in which an output says which card it uses.
+pub const CARD: &str = "tarjeta ";
+/// What the outputs report. Windows has no console, so without it nobody sees the reason.
+static LOG: OnceLock<(std::path::PathBuf, Mutex<std::fs::File>)> = OnceLock::new();
+/// Start an empty report in the data folder.
+pub fn keep_log(dir: &std::path::Path) {
+    let path = dir.join("salida.log");
+    if let Ok(file) = std::fs::File::create(&path) {
+        let _ = LOG.set((path, Mutex::new(file)));
+    }
+}
+fn note(line: &str) {
+    eprintln!("{line}");
+    if let Some((_, file)) = LOG.get()
+        && let Ok(mut file) = file.lock()
+    {
+        let now = chrono::Local::now().format("%H:%M:%S");
+        let _ = writeln!(file, "{now} {line}");
+    }
+}
+/// For the operator, when no engine could draw.
+pub fn failure() -> String {
+    let detail = LOG
+        .get()
+        .map(|(path, _)| format!(" Detalle: {}", path.display()))
+        .unwrap_or_default();
+    format!("La tarjeta gráfica no pudo proyectar. Actualiza su controlador.{detail}")
+}
+fn spawn(
+    route: &crate::displays::Route,
+    attempt: &Attempt,
+    turn: usize,
+    status: &Arc<Mutex<Status>>,
+) -> std::io::Result<Child> {
+    *status.lock().unwrap() = Status {
+        attempt: attempt.clone(),
+        ..Default::default()
+    };
+    let mut child = lumina::clips::quiet(std::env::current_exe()?)
+        .env_remove("LUMINA_CLOUD_KEY")
+        .env(crate::engine::VAR, serde_json::to_string(attempt).unwrap())
+        .env("LUMINA_OUTPUT_TURN", turn.to_string())
+        .arg("--output")
+        .arg(serde_json::to_string(route).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut errors = BufReader::new(child.stderr.take().unwrap());
+    let status = status.clone();
+    std::thread::spawn(move || {
+        let mut line = vec![];
+        while errors.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line);
+            match text.strip_prefix(CARD).map(serde_json::from_str) {
+                Some(Ok(card)) => status.lock().unwrap().card = Some(card),
+                _ => note(text.trim_end()),
+            }
+            line.clear();
+        }
+    });
+    Ok(child)
+}
+/// The way to the current output process, which may be replaced while it starts.
+struct Link {
+    stdin: Option<ChildStdin>,
+    last: Vec<u8>,
+    closed: bool,
+}
+impl Link {
+    fn send(&mut self) {
+        if !self.last.is_empty()
+            && let Some(stdin) = &mut self.stdin
+            && stdin
+                .write_all(&self.last)
+                .and_then(|_| stdin.flush())
+                .is_err()
+        {
+            self.stdin = None;
+        }
+    }
 }
 
 impl Projector {
     pub fn open() -> std::io::Result<(Self, Receiver<Frame>)> {
-        Self::routed(&Default::default())
+        Self::routed(&Default::default(), None)
     }
-    pub fn routed(route: &crate::displays::Route) -> std::io::Result<(Self, Receiver<Frame>)> {
-        let mut child = lumina::clips::quiet(std::env::current_exe()?)
-            .env_remove("LUMINA_CLOUD_KEY")
-            .arg("--output")
-            .arg(serde_json::to_string(route).unwrap())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut writer = child.stdin.take().unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
+    pub fn routed(
+        route: &crate::displays::Route,
+        chosen: Option<Card>,
+    ) -> std::io::Result<(Self, Receiver<Frame>)> {
+        use crate::displays::Role;
+        // OBS needs transparency, which not every way has.
+        let transparent = route.role == Role::Lower;
+        // Identifying is how a chosen card is tested, so it always starts with it.
+        let test = route.role == Role::Identify && chosen.is_some();
+        let good = GOOD
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(card, _)| *card == chosen && !transparent && !test)
+            .map(|(_, attempt)| attempt);
+        let card = chosen.clone();
+        let ways = move |cards: &[Card]| {
+            crate::engine::order(
+                card.as_ref(),
+                good.as_ref(),
+                cards,
+                transparent,
+                cfg!(windows),
+            )
+        };
+        let mut tried = vec![ways(&[]).swap_remove(0)];
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut child = spawn(route, &tried[0], 0, &status)?;
+        let mut stdout = child.stdout.take().unwrap();
         // Coalesce queued changes. Never block the GPUI event loop on the child.
         let (tx, pending) = async_channel::bounded::<Request>(1);
         let rx = pending.clone();
         let (ack, frames) = async_channel::bounded(1);
+        let link = Arc::new(Mutex::new(Link {
+            stdin: child.stdin.take(),
+            last: vec![],
+            closed: false,
+        }));
+        let writer = link.clone();
         std::thread::spawn(move || {
             while let Ok(req) = rx.recv_blocking() {
-                if serde_json::to_writer(&mut writer, &req).is_err()
-                    || writer.write_all(b"\n").is_err()
-                    || writer.flush().is_err()
-                {
-                    break;
-                }
+                let Ok(mut line) = serde_json::to_vec(&req) else {
+                    continue;
+                };
+                line.push(b'\n');
+                let mut link = writer.lock().unwrap();
+                link.last = line;
+                link.send();
             }
+            let mut link = writer.lock().unwrap();
+            link.closed = true;
+            link.stdin = None;
         });
+        let state = status.clone();
+        let target = route.clone();
+        let choice = chosen.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(frame)) = Frame::read_from(&mut reader) {
-                if ack.force_send(frame).is_err() {
+            loop {
+                let mut reader = BufReader::new(stdout);
+                let mut drew = false;
+                while let Ok(Some(frame)) = Frame::read_from(&mut reader) {
+                    if !drew && !transparent {
+                        *GOOD.lock().unwrap() =
+                            Some((choice.clone(), tried[tried.len() - 1].clone()));
+                    }
+                    drew = true;
+                    if ack.force_send(frame).is_err() {
+                        break;
+                    }
+                }
+                drop(reader);
+                let Ok(end) = child.wait() else { break };
+                if !end.success() {
+                    let Attempt { engine, card } = &tried[tried.len() - 1];
+                    note(&format!(
+                        "{} terminó: {end} · {engine:?} · {} · {}",
+                        target.role.title(),
+                        card.as_ref().map_or("tarjeta automática", |c| &c.name),
+                        if drew { "ya dibujaba" } else { "sin dibujar" }
+                    ));
+                }
+                // Without the lock: looking for the cards takes a while.
+                let next = crate::engine::retry(drew, end.success(), end.code())
+                    .then(|| {
+                        let mut cards = crate::engine::known();
+                        if cards.is_empty() {
+                            cards = crate::engine::discover();
+                        }
+                        ways(&cards).into_iter().find(|a| !tried.contains(a))
+                    })
+                    .flatten();
+                let mut link = link.lock().unwrap();
+                if link.closed {
                     break;
                 }
+                let again =
+                    next.and_then(|n| Some((spawn(&target, &n, tried.len(), &state).ok()?, n)));
+                let Some((process, next)) = again else {
+                    state.lock().unwrap().failed = !drew && !end.success();
+                    break;
+                };
+                tried.push(next);
+                child = process;
+                stdout = child.stdout.take().unwrap();
+                link.stdin = child.stdin.take();
+                link.send();
             }
-            drop(reader);
-            let _ = child.wait();
         });
         Ok((
             Self {
@@ -219,9 +394,48 @@ impl Projector {
                 scene: Scene::default(),
                 seq: 0,
                 presented: 0,
+                chosen,
+                status,
             },
             frames,
         ))
+    }
+    /// Card that is drawing.
+    pub fn card(&self) -> Option<Card> {
+        self.status.lock().unwrap().card.clone()
+    }
+    /// The way that automatic mode found, to use it again when the app opens.
+    pub fn found(&self) -> Option<Attempt> {
+        let attempt = self.status.lock().unwrap().attempt.clone();
+        (self.chosen.is_none()
+            && attempt != Attempt::default()
+            && attempt.engine != Engine::Processor)
+            .then_some(attempt)
+    }
+    /// What the operator has to know when it is not drawing as expected.
+    pub fn warning(&self) -> Option<String> {
+        let status = self.status.lock().unwrap();
+        if status.attempt.engine == Engine::Processor {
+            return Some(
+                "Modo compatible: proyecta el procesador. Usa fondos fijos si va lento.".into(),
+            );
+        }
+        let (chosen, used) = (self.chosen.as_ref()?, status.card.as_ref()?);
+        if chosen.same(used) {
+            return None;
+        }
+        let cards = crate::engine::known();
+        Some(
+            if !cards.is_empty() && !cards.iter().any(|c| c.same(chosen)) {
+                format!("La tarjeta elegida no está. Se usa {}.", used.name)
+            } else {
+                format!("{} no pudo proyectar. Se usa {}.", chosen.name, used.name)
+            },
+        )
+    }
+    /// No engine could draw it. Known once the frames end.
+    pub fn failed(&self) -> bool {
+        self.status.lock().unwrap().failed
     }
     pub fn send(&mut self, scene: Scene) {
         self.seq += 1;

@@ -58,7 +58,7 @@ Adora runs as two kinds of process. The main one shows the operator interface. E
 | Services | `service.rs` |
 | Deleting from the library | `remove.rs` |
 | Monitors and output settings | `screens.rs`, `displays.rs`, `cover.rs` |
-| Output process and drawing | `projector.rs`, `output.rs`, `picture.rs`, `playback.rs`, `video.rs`, `fade.rs`, `*.wgsl` |
+| Output process and drawing | `projector.rs`, `engine.rs`, `output.rs`, `picture.rs`, `playback.rs`, `video.rs`, `fade.rs`, `*.wgsl` |
 | Live preview | `monitor.rs` |
 | AI and online search | `analysis.rs`, `cloud.rs`, `provider.rs`, `catalog.rs`, `lrclib.rs`, `theme.rs`, `topic.rs` |
 

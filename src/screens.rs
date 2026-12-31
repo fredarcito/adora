@@ -1,6 +1,7 @@
 use super::*;
 use crate::controls::Face;
 use crate::displays::{Display, Role, Route};
+use crate::engine::{Attempt, Card};
 use crate::interface::{level, level_field};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,9 @@ pub struct Config {
     hd: bool,
     #[serde(default)]
     text: OutputText,
+    /// Graphics card that draws the outputs. Automatic without one.
+    #[serde(default)]
+    pub card: Option<Card>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,6 +97,9 @@ pub struct Screens {
     draft: Config,
     devices: Vec<Display>,
     scanning: bool,
+    cards: Vec<Card>,
+    /// What automatic mode found and is already stored.
+    pub way: Option<Attempt>,
     pub extras: [Option<Projector>; 2],
     epochs: [u64; 2],
     confirmed: [bool; 2],
@@ -113,8 +120,14 @@ pub struct Screens {
 impl Screens {
     pub fn new(db: &Library, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let saved: Config = db.setting("screens").ok().flatten().unwrap_or_default();
+        let way: Option<Attempt> = db.setting("output-engine").ok().flatten();
+        if let Some(way) = &way {
+            crate::projector::remember(way.clone());
+        }
         Self {
             open: false,
+            cards: vec![],
+            way,
             draft: saved.clone(),
             saved,
             devices: vec![],
@@ -138,6 +151,16 @@ impl Screens {
     /// Congregation and return monitors that disappeared during the projection.
     pub fn waiting(&self) -> [bool; 2] {
         [self.lost_house.is_some(), self.lost_stage]
+    }
+    /// Cards to choose from, with the chosen one even if it is not there now.
+    fn choices(&self) -> Vec<Card> {
+        let mut cards = self.cards.clone();
+        for card in [&self.saved.card, &self.draft.card].into_iter().flatten() {
+            if !cards.iter().any(|c| c.same(card)) {
+                cards.push(card.clone());
+            }
+        }
+        cards
     }
     pub fn assigned(&self) -> bool {
         self.saved.house.is_some()
@@ -229,6 +252,8 @@ pub enum Cmd {
     Shadow,
     Lower,
     Hd(bool),
+    /// Row of the graphics card. The first one is automatic.
+    Card(usize),
     Apply(bool),
     Message(bool),
     Timer(i64),
@@ -283,7 +308,10 @@ impl Workspace {
                 self.stage_closed(cx);
                 continue;
             }
-            let (p, frames) = match Projector::routed(&self.screens.saved.route(role)) {
+            let (p, frames) = match Projector::routed(
+                &self.screens.saved.route(role),
+                self.screens.saved.card.clone(),
+            ) {
                 Ok(pair) => pair,
                 Err(e) => {
                     self.notice = format!("{} · {e}", role.title());
@@ -339,10 +367,21 @@ impl Workspace {
         }
     }
     /// The congregation process ended. Tell a missing monitor from a closed window.
-    pub fn house_closed(&mut self, mut scene: Scene, shown: bool, cx: &mut Context<Self>) {
+    pub fn house_closed(
+        &mut self,
+        mut scene: Scene,
+        shown: bool,
+        failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let closed = if failed {
+            crate::projector::failure()
+        } else {
+            "La ventana de Congregación se cerró.".into()
+        };
         let assigned = self.screens.saved.house.clone();
         let Some(display) = assigned.filter(|_| !self.screens.windowed) else {
-            self.end_projection("La ventana de Congregación se cerró.".into(), cx);
+            self.end_projection(closed, cx);
             return;
         };
         if !scene.repeat && scene.photo.as_deref().is_some_and(lumina::clips::video) {
@@ -363,7 +402,7 @@ impl Workspace {
                     let present = display.resolve(&found).is_some();
                     this.screens.devices = found;
                     if present {
-                        this.end_projection("La ventana de Congregación se cerró.".into(), cx);
+                        this.end_projection(closed, cx);
                         return;
                     }
                 }
@@ -500,6 +539,20 @@ impl Workspace {
                     return;
                 }
                 s.scanning = true;
+                // Apart from the monitors, which must not wait for the drivers.
+                cx.spawn(async move |this, cx| {
+                    let cards = cx
+                        .background_executor()
+                        .spawn(async { crate::engine::discover() })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.screens.cards != cards {
+                            this.screens.cards = cards;
+                            cx.notify()
+                        }
+                    });
+                })
+                .detach();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
@@ -535,18 +588,40 @@ impl Workspace {
                     display: Some(d.clone()),
                     hd: false,
                 };
-                match Projector::routed(&route) {
+                match Projector::routed(&route, s.draft.card.clone()) {
                     Ok((mut p, frames)) => {
                         p.send(Scene {
-                            text: format!("LUMINA   ·   {}\n{}", i + 1, d.label()),
+                            text: format!("ADORA   ·   {}\n{}", i + 1, d.label()),
                             ..Default::default()
                         });
-                        cx.spawn(async move |_, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(4))
-                                .await;
+                        cx.spawn(async move |this, cx| {
+                            // The four seconds count once it is seen: a slow computer
+                            // or a second engine takes a while.
+                            let clock = cx.background_executor().clone();
+                            let wait = |ms| clock.timer(std::time::Duration::from_millis(ms));
+                            let mut drew = false;
+                            for _ in 0..200 {
+                                drew = frames.try_recv().is_ok();
+                                if drew || frames.is_closed() {
+                                    break;
+                                }
+                                wait(100).await;
+                            }
+                            if drew {
+                                if let Some(text) = p.warning() {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.notice = text;
+                                        cx.notify()
+                                    });
+                                }
+                                wait(4000).await;
+                            } else if p.failed() || !frames.is_closed() {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.notice = crate::projector::failure();
+                                    cx.notify()
+                                });
+                            }
                             drop(p);
-                            drop(frames);
                         })
                         .detach()
                     }
@@ -580,6 +655,9 @@ impl Workspace {
             Cmd::Stage => s.draft.stage_on = !s.draft.stage_on,
             Cmd::Lower => s.draft.lower = !s.draft.lower,
             Cmd::Hd(on) => s.draft.hd = on,
+            Cmd::Card(i) => {
+                s.draft.card = i.checked_sub(1).and_then(|i| s.choices().get(i).cloned())
+            }
             Cmd::Timer(_) | Cmd::CustomTimer | Cmd::Stopwatch => {
                 let now = chrono::Local::now().timestamp();
                 let minutes = match cmd {
@@ -619,6 +697,12 @@ impl Workspace {
                 {
                     self.notice = e;
                     return;
+                }
+                if s.saved.card != s.draft.card && self.output.is_some() {
+                    // Never cut the picture of a service.
+                    self.notice =
+                        "Guardado. La tarjeta gráfica cambia al volver a abrir la proyección."
+                            .into();
                 }
                 s.saved = s.draft.clone();
                 s.lost_stage = false;
@@ -673,6 +757,64 @@ impl Workspace {
                 }
             }
         }
+    }
+    /// Only for computers with more than one graphics card.
+    fn card_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let s = &self.screens;
+        let cards = s.choices();
+        if cards.len() < 2 && s.draft.card.is_none() && s.saved.card.is_none() {
+            return None;
+        }
+        let used = self.output.as_ref().and_then(|p| p.card());
+        let row = |i: usize, name: String, on: bool, tag: &'static str, cx: &mut Context<Self>| {
+            row()
+                .id(("card", i))
+                .h(px(32.))
+                .px_2()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if on { ACCENT } else { EDGE }))
+                .when(on, |el| el.bg(rgba(0x9d90ff2e)))
+                .cursor_pointer()
+                .child(interface::dot(if on { ACCENT } else { 0x3a465a }))
+                .child(div().flex_1().truncate().child(name))
+                .child(muted(tag).flex_none())
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.act(Action::Screens(Cmd::Card(i)), w, cx);
+                    cx.notify()
+                }))
+        };
+        let chosen = s.draft.card.as_ref();
+        let mut list = col().gap_1().child(row(
+            0,
+            "Automática".into(),
+            chosen.is_none(),
+            "Recomendada",
+            cx,
+        ));
+        for (i, card) in cards.iter().enumerate() {
+            let tag = if used.as_ref().is_some_and(|u| u.same(card)) {
+                "En uso"
+            } else if !s.cards.is_empty() && !s.cards.iter().any(|c| c.same(card)) {
+                "No está"
+            } else {
+                ""
+            };
+            let on = chosen.is_some_and(|c| c.same(card));
+            list = list.child(row(i + 1, card.name.clone(), on, tag, cx));
+        }
+        Some(
+            col()
+                .gap_2()
+                .child(rule())
+                .child(title("Tarjeta gráfica"))
+                .child(list)
+                .child(
+                    muted("Cámbiala solo si la proyección falla. Pruébala con Identificar.")
+                        .whitespace_normal(),
+                ),
+        )
     }
     /// Scaled drawing of the desktop with the role of every monitor.
     fn display_map(&self, cx: &mut Context<Self>) -> Div {
@@ -991,7 +1133,8 @@ impl Workspace {
             )
             .child(muted(
                 "En un monitor asignado se usa su resolución completa.",
-            ));
+            ))
+            .children(self.card_picker(cx));
         let house = self.output_card(
             0,
             "Para la escena completa de OBS, captura la ventana «Adora · Congregación». Es la misma imagen y no duplica el audio.",

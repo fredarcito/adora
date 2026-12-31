@@ -263,25 +263,66 @@ impl Base {
     }
 }
 impl Renderer {
-    async fn new(window: Arc<Window>, role: Role) -> Self {
-        let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone()).unwrap();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .expect("No hay GPU compatible");
+    async fn new(window: Arc<Window>, role: Role) -> Result<Self, String> {
+        use crate::engine::{Card, Engine};
+        let attempt = crate::engine::current();
+        #[cfg(debug_assertions)]
+        {
+            let number = |name| std::env::var(name).ok()?.parse::<usize>().ok();
+            if number("LUMINA_FAIL_ENGINES") > Some(number("LUMINA_OUTPUT_TURN").unwrap_or(0)) {
+                return Err("fallo simulado".into());
+            }
+        }
+        let backends = attempt.engine.backends();
+        let processor = attempt.engine == Engine::Processor;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| e.to_string())?;
+        let adapter = if let Some(card) = &attempt.card {
+            instance
+                .enumerate_adapters(backends)
+                .into_iter()
+                .find(|a| card.same(&Card::of(&a.get_info())) && a.is_surface_supported(&surface))
+                .ok_or_else(|| format!("{} no está o no puede usar esta ventana", card.name))?
+        } else {
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: processor,
+                    ..Default::default()
+                })
+                .await
+                .ok_or("No hay GPU compatible")?
+        };
         let info = adapter.get_info();
-        let (device, queue) = adapter
-            .request_device(&Default::default(), None)
-            .await
-            .unwrap();
+        // Windows offers its own drawing with the processor among the cards. It is only
+        // for the last engine, once every way to use the real card has failed.
+        if cfg!(windows) && !processor && info.device_type == wgpu::DeviceType::Cpu {
+            return Err(format!("{} dibuja con el procesador", info.name));
+        }
+        let (device, queue) = match adapter.request_device(&Default::default(), None).await {
+            Ok(pair) => pair,
+            // Old cards do not reach the usual limits. Nothing here needs them.
+            Err(_) => adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                            .using_resolution(adapter.limits()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .map_err(|e| format!("{} {:?}: {e}", info.name, info.backend))?,
+        };
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .unwrap();
+            .ok_or("La tarjeta no puede dibujar en esta ventana")?;
         if role == Role::Lower {
             let modes = surface.get_capabilities(&adapter).alpha_modes;
             let Some(alpha) = [
@@ -298,14 +339,19 @@ impl Renderer {
                         || info.backend == wgpu::Backend::Metal)
             }) else {
                 eprintln!("OBS: la superficie no admite transparencia");
-                std::process::exit(3);
+                std::process::exit(crate::engine::OPAQUE);
             };
             config.alpha_mode = alpha;
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         eprintln!(
-            "Adora · {} {:?} {}×{}",
-            info.name, info.backend, config.width, config.height
+            "Adora · {} {:?} {}×{} · controlador {} {}",
+            info.name, info.backend, config.width, config.height, info.driver, info.driver_info
+        );
+        eprintln!(
+            "{}{}",
+            crate::projector::CARD,
+            serde_json::to_string(&Card::of(&info)).unwrap()
         );
         let module = device.create_shader_module(wgpu::include_wgsl!("slide.wgsl"));
         let make_pipeline = |entry| {
@@ -382,7 +428,7 @@ impl Renderer {
             window,
         };
         state.resize();
-        state
+        Ok(state)
     }
     fn resize(&mut self) {
         let size = self.window.inner_size();
@@ -967,6 +1013,15 @@ struct Output {
     pending: Option<u64>,
     seq: u64,
     reported: bool,
+    /// Something was drawn at least once.
+    drew: bool,
+    /// Since when the first picture is failing.
+    stuck: Option<Instant>,
+}
+/// The main process tries another engine, or tells the operator.
+fn fail(reason: &str) -> ! {
+    eprintln!("{reason}");
+    std::process::exit(crate::engine::FAILED)
 }
 impl ApplicationHandler<Option<Request>> for Output {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1008,10 +1063,10 @@ impl ApplicationHandler<Option<Request>> for Output {
                     window.set_visible(true);
                 }
             }
-            self.renderer = Some(pollster::block_on(Renderer::new(
-                Arc::new(window),
-                self.route.role,
-            )));
+            match pollster::block_on(Renderer::new(Arc::new(window), self.route.role)) {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(e) => fail(&e),
+            }
         }
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, request: Option<Request>) {
@@ -1127,6 +1182,7 @@ impl ApplicationHandler<Option<Request>> for Output {
             WindowEvent::RedrawRequested => match r.draw(&self.scene, self.seq, self.route.preview)
             {
                 Ok(frame) => {
+                    self.drew = true;
                     let ready = frame.missing
                         || frame.video_frames > 0
                         || r.player.is_none()
@@ -1152,8 +1208,20 @@ impl ApplicationHandler<Option<Request>> for Output {
                         }
                     }
                 }
-                Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                Err(_) => {
+                Err(e @ wgpu::SurfaceError::OutOfMemory) => fail(&e.to_string()),
+                Err(e) => {
+                    // macOS also ends here while the window is covered.
+                    if cfg!(windows)
+                        && !self.drew
+                        && self
+                            .stuck
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            .as_secs()
+                            >= 3
+                    {
+                        fail(&e.to_string())
+                    }
                     r.resize();
                     r.window.request_redraw()
                 }

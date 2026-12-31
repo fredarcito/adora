@@ -73,6 +73,7 @@ fn parse(line: &str) -> Option<Action> {
         "return-off" => Action::Screens(screens::Cmd::Stage),
         "lower" => Action::Screens(screens::Cmd::Lower),
         "identify" => Action::Screens(screens::Cmd::Identify(i)),
+        "card" => Action::Screens(screens::Cmd::Card(i)),
         "apply" => Action::Screens(screens::Cmd::Apply(true)),
         "stopwatch" => Action::Screens(screens::Cmd::Stopwatch),
         "topic" => Action::Topic(topic::Cmd::Window),

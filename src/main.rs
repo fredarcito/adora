@@ -4,6 +4,7 @@ mod controls;
 mod cover;
 mod displays;
 mod editor;
+mod engine;
 mod fade;
 mod gallery;
 mod interface;
@@ -645,7 +646,10 @@ impl Workspace {
             // Known to be missing: straight to a window, without a failed attempt first.
             let absent = self.screens.absent().cloned();
             self.screens.windowed |= absent.is_some();
-            let (p, frames) = match Projector::routed(&self.screens.house_route()) {
+            let (p, frames) = match Projector::routed(
+                &self.screens.house_route(),
+                self.screens.saved.card.clone(),
+            ) {
                 Ok(pair) => pair,
                 Err(err) => {
                     self.notice = format!("No se pudo abrir la salida: {err}");
@@ -673,6 +677,17 @@ impl Workspace {
                                 let changed = p.presented != frame.seq
                                     || this.live_image.is_none()
                                     || this.screens.dimensions != Some((frame.width, frame.height));
+                                if p.presented == 0 {
+                                    if let Some(text) = p.warning() {
+                                        this.notice = text;
+                                    }
+                                    if let Some(way) = p.found()
+                                        && this.screens.way.as_ref() != Some(&way)
+                                        && this.db.store("output-engine", &way).is_ok()
+                                    {
+                                        this.screens.way = Some(way);
+                                    }
+                                }
                                 p.presented = frame.seq;
                                 if let Some(pixels) = frame.pixels.take() {
                                     LiveImage::show(&mut this.live_image, pixels, cx);
@@ -711,7 +726,7 @@ impl Workspace {
                             let pixels = old.read(cx).0.clone();
                             cx.drop_image(pixels, None);
                         }
-                        this.house_closed(p.scene.clone(), p.presented > 0, cx);
+                        this.house_closed(p.scene.clone(), p.presented > 0, p.failed(), cx);
                         cx.notify();
                     }
                 });
@@ -1665,6 +1680,10 @@ fn start() -> Result<(), String> {
             displays::scan();
             return Ok(());
         }
+        Some("--cards") => {
+            engine::scan();
+            return Ok(());
+        }
         Some("--output") => {
             output::run();
             return Ok(());
@@ -1707,6 +1726,7 @@ fn start() -> Result<(), String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| place(e.to_string()))?;
     let db = Library::open(&dir.join("lumina.sqlite3")).map_err(place)?;
+    projector::keep_log(&dir);
     let songs = db.all()?;
     if smoke {
         let test = dir.join("prueba.png");

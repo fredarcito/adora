@@ -159,6 +159,7 @@ Adora was first called Lumina. The package name, these variables and the databas
 
 ## Data and privacy
 
+- If the projection does not open, `salida.log` in the library folder says why. It is emptied every time Adora starts. On computers with two graphics cards, **Pantallas > Tarjeta gráfica** chooses the one that draws the projection.
 - The library is stored in `~/Library/Application Support/Adora` on macOS and `%LOCALAPPDATA%\Adora` on Windows. If a library from the Lumina version exists, Adora keeps using that folder.
 - API keys saved in the app go to the system credential store, not to the library.
 - Online searches send your query to the service being used. Cloud AI features send the text they need, such as lyrics or a sermon topic, to the provider you chose and may cost money.
