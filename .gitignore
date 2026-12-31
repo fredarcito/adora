@@ -1,0 +1,7 @@
+/target
+/.codegraph/
+/releases/
+.DS_Store
+__pycache__/
+*.log
+.env*

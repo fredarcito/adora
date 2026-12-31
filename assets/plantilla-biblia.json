@@ -1,0 +1,29 @@
+{
+  "name": "Nombre completo de la Biblia",
+  "abbreviation": "SIGLA",
+  "books": [
+    {
+      "name": "Génesis",
+      "chapters": [
+        {
+          "chapter": 1,
+          "verses": [
+            { "verse": 1, "text": "EN el principio crió Dios los cielos y la tierra." },
+            { "verse": 2, "text": "Y la tierra estaba desordenada y vacía, y las tinieblas estaban sobre la haz del abismo, y el Espíritu de Dios se movía sobre la haz de las aguas." }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Juan",
+      "chapters": [
+        {
+          "chapter": 3,
+          "verses": [
+            { "verse": 16, "text": "Porque de tal manera amó Dios al mundo, que ha dado á su Hijo unigénito, para que todo aquel que en él cree, no se pierda, mas tenga vida eterna." }
+          ]
+        }
+      ]
+    }
+  ]
+}
