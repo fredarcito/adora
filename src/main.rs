@@ -625,16 +625,22 @@ impl Workspace {
         scene.background_cut = self.gallery.cut(scene.background.as_deref());
         scene.frame = self.gallery.frame(scene.photo.as_deref());
         if self.output.is_none() {
-            let (p, frames) =
-                match Projector::routed(&self.screens.saved.route(displays::Role::House)) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        self.notice = format!("No se pudo abrir la salida: {err}");
-                        return;
-                    }
-                };
+            // Known to be missing: straight to a window, without a failed attempt first.
+            let absent = self.screens.absent().cloned();
+            self.screens.windowed |= absent.is_some();
+            let (p, frames) = match Projector::routed(&self.screens.house_route()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.notice = format!("No se pudo abrir la salida: {err}");
+                    return;
+                }
+            };
             self.output = Some(p);
             self.start_extras(cx);
+            if let Some(display) = absent {
+                self.notice = self.windowed_notice(&display);
+                self.watch_displays(cx);
+            }
             self.generation += 1;
             let generation = self.generation;
             cx.spawn(async move |this, cx| {
@@ -688,7 +694,7 @@ impl Workspace {
                             let pixels = old.read(cx).0.clone();
                             cx.drop_image(pixels, None);
                         }
-                        this.house_closed(p.scene.clone(), cx);
+                        this.house_closed(p.scene.clone(), p.presented > 0, cx);
                         cx.notify();
                     }
                 });
@@ -1716,6 +1722,12 @@ fn start() -> Result<(), String> {
                         cx.new(|cx| Workspace::new(db, songs, dir, items, media, lists, w, cx));
                     #[cfg(debug_assertions)]
                     view.update(cx, |workspace, cx| workspace.review(w, cx));
+                    view.update(cx, |workspace, cx| {
+                        // Know from the start whether the chosen monitor is there.
+                        if workspace.screens.assigned() {
+                            workspace.watch_displays(cx);
+                        }
+                    });
                     if smoke {
                         view.update(cx, |workspace, cx| {
                             if video_test {workspace.preview_probe=Some(Default::default());}

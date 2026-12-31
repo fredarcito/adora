@@ -1021,13 +1021,10 @@ impl Workspace {
                     .flex_none()
                     .items_start()
                     .child(
-                        col()
+                        title("Configuración")
                             .flex_1()
-                            .gap_1()
-                            .child(title("Inteligencia artificial").text_size(px(20.)).line_height(px(26.)))
-                            .child(note(
-                                "Separa la letra en versos y coros, y entiende qué canto buscas. Es opcional.",
-                            )),
+                            .text_size(px(20.))
+                            .line_height(px(32.)),
                     )
                     .child(level(self.button(
                         "exit-cloud",
@@ -1036,6 +1033,62 @@ impl Workspace {
                         Action::Provider(Cmd::Panel),
                         cx,
                     ))),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .gap_4()
+                    .p(px(14.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(PANEL))
+                    .child(
+                        div()
+                            .w(px(144.))
+                            .h(px(81.))
+                            .flex_none()
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(EDGE))
+                            .child(self.logo_preview()),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(title("Logo de la iglesia").text_size(px(14.5)))
+                            .child(note(
+                                "Se ve al abrir Adora y con «Mostrar logo». Puede ser imagen o video.",
+                            )),
+                    )
+                    .children(self.gallery.logo_index().map(|i| {
+                        level(self.button(
+                            "screen-logo-usual",
+                            "Usar el de Adora",
+                            false,
+                            Action::Gallery(crate::gallery::Command::Logo(i)),
+                            cx,
+                        ))
+                    }))
+                    .child(level(self.button(
+                        "screen-logo",
+                        "Cambiar logo",
+                        true,
+                        Action::Gallery(crate::gallery::Command::PickLogo),
+                        cx,
+                    ))),
+            )
+            .child(
+                col()
+                    .flex_none()
+                    .gap(px(2.))
+                    .mt_2()
+                    .child(title("Inteligencia artificial").text_size(px(16.)).line_height(px(22.)))
+                    .child(note(
+                        "Separa la letra en versos y coros, y entiende qué canto buscas. Es opcional.",
+                    )),
             )
             .child(choices)
             .child(

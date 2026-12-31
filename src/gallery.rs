@@ -350,7 +350,7 @@ impl Workspace {
             Command::Logo(i) => {
                 let hash = g.items[i].hash.clone();
                 let logo = (g.logo.as_ref() != Some(&hash)).then_some(hash);
-                self.keep_logo(logo);
+                self.change_logo(logo, w, cx);
             }
             Command::HideLogo => {
                 let empty = self
@@ -388,7 +388,7 @@ impl Workspace {
                         ),
                         None => None,
                     };
-                    let _ = this.update_in(cx, |this, _, cx| {
+                    let _ = this.update_in(cx, |this, w, cx| {
                         this.gallery.busy = false;
                         match result {
                             Some(Ok((items, hash))) => {
@@ -396,7 +396,7 @@ impl Workspace {
                                 this.gallery.items = items;
                                 this.gallery.selected = None;
                                 this.gallery.folder = None;
-                                this.keep_logo(Some(hash));
+                                this.change_logo(Some(hash), w, cx);
                             }
                             Some(Err(e)) => this.notice = e,
                             None => {}
@@ -1015,6 +1015,16 @@ impl Workspace {
         match self.db.store("logo", &logo) {
             Ok(()) => self.gallery.logo = logo,
             Err(e) => self.notice = e,
+        }
+    }
+    /// Whoever is seeing the logo sees the new one at once. Otherwise nothing goes out.
+    fn change_logo(&mut self, logo: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        let live = self.logo_live();
+        self.keep_logo(logo);
+        if live {
+            self.act(Action::Gallery(Command::ShowLogo), w, cx);
+        } else if self.output.is_some() {
+            self.notice = "Logo cambiado. Pulsa «Mostrar logo» para verlo.".into();
         }
     }
     /// The logo of the church, or the one of Adora until there is one.

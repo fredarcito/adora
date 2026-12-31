@@ -106,6 +106,8 @@ pub struct Screens {
     /// Scene to restore when the assigned congregation monitor returns.
     lost_house: Option<Scene>,
     lost_stage: bool,
+    /// The assigned monitor was not there, so the projection opened in a window.
+    pub windowed: bool,
     watching: bool,
 }
 impl Screens {
@@ -129,6 +131,7 @@ impl Screens {
             images: [None, None],
             lost_house: None,
             lost_stage: false,
+            windowed: false,
             watching: false,
         }
     }
@@ -136,7 +139,27 @@ impl Screens {
     pub fn waiting(&self) -> [bool; 2] {
         [self.lost_house.is_some(), self.lost_stage]
     }
+    pub fn assigned(&self) -> bool {
+        self.saved.house.is_some()
+    }
+    /// The assigned monitor, when it is known not to be connected.
+    pub fn absent(&self) -> Option<&Display> {
+        self.missing(&self.saved.house)
+    }
+    fn missing<'a>(&self, display: &'a Option<Display>) -> Option<&'a Display> {
+        display
+            .as_ref()
+            .filter(|d| !self.devices.is_empty() && d.resolve(&self.devices).is_none())
+    }
+    pub fn house_route(&self) -> displays::Route {
+        let mut route = self.saved.route(Role::House);
+        if self.windowed {
+            route.display = None;
+        }
+        route
+    }
     pub fn forget(&mut self) {
+        self.windowed = false;
         self.lost_house = None;
         self.lost_stage = false;
     }
@@ -256,6 +279,10 @@ impl Workspace {
             if !enabled || self.screens.extras[i].is_some() {
                 continue;
             }
+            if i == 0 && self.screens.missing(&self.screens.saved.stage).is_some() {
+                self.stage_closed(cx);
+                continue;
+            }
             let (p, frames) = match Projector::routed(&self.screens.saved.route(role)) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -312,9 +339,9 @@ impl Workspace {
         }
     }
     /// The congregation process ended. Tell a missing monitor from a closed window.
-    pub fn house_closed(&mut self, mut scene: Scene, cx: &mut Context<Self>) {
+    pub fn house_closed(&mut self, mut scene: Scene, shown: bool, cx: &mut Context<Self>) {
         let assigned = self.screens.saved.house.clone();
-        let Some(display) = assigned else {
+        let Some(display) = assigned.filter(|_| !self.screens.windowed) else {
             self.end_projection("La ventana de Congregación se cerró.".into(), cx);
             return;
         };
@@ -332,11 +359,25 @@ impl Workspace {
                 if this.output.is_some() {
                     return;
                 }
-                if found.is_ok_and(|v| display.resolve(&v).is_some()) {
-                    this.end_projection("La ventana de Congregación se cerró.".into(), cx);
-                    return;
+                if let Ok(found) = found {
+                    let present = display.resolve(&found).is_some();
+                    this.screens.devices = found;
+                    if present {
+                        this.end_projection("La ventana de Congregación se cerró.".into(), cx);
+                        return;
+                    }
                 }
                 this.queue.playing = playing;
+                if !shown {
+                    // It never appeared: the operator has just asked for it and must see it.
+                    this.screens.lost_house = None;
+                    this.screens.windowed = true;
+                    this.send_scene(scene, cx);
+                    this.notice = this.windowed_notice(&display);
+                    this.watch_displays(cx);
+                    cx.notify();
+                    return;
+                }
                 this.screens.lost_house = Some(scene);
                 this.notice = format!(
                     "{} desconectado. La proyección vuelve sola al reconectarlo.",
@@ -347,6 +388,12 @@ impl Workspace {
             });
         })
         .detach();
+    }
+    pub fn windowed_notice(&self, display: &Display) -> String {
+        format!(
+            "{} no está conectado. Se proyecta en una ventana y pasará a él al conectarlo.",
+            display.title()
+        )
     }
     fn end_projection(&mut self, notice: String, cx: &mut Context<Self>) {
         self.screens.close();
@@ -360,23 +407,32 @@ impl Workspace {
     }
     fn stage_closed(&mut self, cx: &mut Context<Self>) {
         self.screens.lost_stage = true;
-        self.notice = "El retorno se cerró. Vuelve solo al reconectar su monitor.".into();
+        self.notice = match self.screens.saved.house.clone() {
+            // The projection matters more than the return.
+            Some(d) if self.screens.windowed => self.windowed_notice(&d),
+            _ => "El retorno se cerró. Vuelve solo al reconectar su monitor.".into(),
+        };
         self.watch_displays(cx);
         cx.notify();
     }
     /// Poll monitors only while the panel is open or one of them is missing.
-    fn watch_displays(&mut self, cx: &mut Context<Self>) {
+    pub fn watch_displays(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.screens.watching, true) {
             return;
         }
         cx.spawn(async move |this, cx| {
+            let mut pause = 2500;
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(2500))
+                    .timer(std::time::Duration::from_millis(pause))
                     .await;
                 let needed = this.update(cx, |this, _| {
                     let s = &mut this.screens;
-                    s.watching = s.open || s.waiting() != [false; 2];
+                    let now = s.open || s.waiting() != [false; 2] || s.windowed;
+                    // With nothing on screen there is no hurry, and looking has a cost.
+                    pause = if now { 2500 } else { 10_000 };
+                    let unknown = s.saved.house.is_some() && s.devices.is_empty();
+                    s.watching = now || unknown || s.absent().is_some();
                     s.watching
                 });
                 if !needed.unwrap_or(false) {
@@ -395,6 +451,16 @@ impl Workspace {
                     let stage = present(&this.screens.saved.stage);
                     let changed = this.screens.devices != devices;
                     this.screens.devices = devices;
+                    if house && std::mem::take(&mut this.screens.windowed) {
+                        let route = this.screens.house_route();
+                        this.screens.dimensions = None;
+                        if let Some(p) = &mut this.output {
+                            p.route = route;
+                            p.send(p.scene.clone());
+                            this.notice = "Monitor conectado. La proyección ya está en él.".into();
+                        }
+                        cx.notify();
+                    }
                     if house && let Some(scene) = this.screens.lost_house.take() {
                         this.notice = "Monitor reconectado. Proyección restaurada.".into();
                         if this.output.is_none() {
@@ -556,6 +622,7 @@ impl Workspace {
                 }
                 s.saved = s.draft.clone();
                 s.lost_stage = false;
+                s.windowed = false;
                 let resume = s.lost_house.take();
                 if let Some(p) = &mut self.output {
                     let next = s.saved.route(Role::House);

@@ -430,6 +430,10 @@ fn hint(id: &ElementId) -> Option<&'static str> {
         }
         "live-media" => "Lo oculta sin quitarlo. Otro clic lo devuelve",
         "live-logo" => "Pone el logo en toda la pantalla. Otro clic regresa a lo que estaba",
+        "screen-logo" => {
+            "Elige una imagen o un video. Si el logo se está viendo, cambia al momento"
+        }
+        "screen-logo-usual" => "Quita el tuyo y vuelve al de Adora. El archivo sigue en Multimedia",
         "pick-logo" => "La imagen que se ve al abrir Adora y que puedes proyectar",
         "live-black" => "Pone todo en negro por un momento. Otro clic lo devuelve igual que estaba",
         "live-freeze" => "La iglesia sigue viendo esto mientras preparas otra cosa",
@@ -690,7 +694,7 @@ impl Workspace {
             .child(self.nav(
                 "gear",
                 "",
-                "Configuración de IA",
+                "Configuración: logo e inteligencia artificial",
                 self.provider.open,
                 Action::Provider(provider::Cmd::Panel),
                 cx,
@@ -1045,7 +1049,12 @@ impl Workspace {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(144.))
+                    // The shape of the screen at any width of the panel, so nothing is cut.
+                    .min_h(px(143.))
+                    .map(|mut el| {
+                        el.style().aspect_ratio = Some(16. / 9.);
+                        el
+                    })
                     .flex_none()
                     .overflow_hidden()
                     .rounded_md()
@@ -1098,6 +1107,10 @@ impl Workspace {
         controls = controls.children(before);
         if scene.is_none() {
             // Says what will happen and on which monitor before it happens.
+            let absent = self
+                .screens
+                .absent()
+                .map(|d| format!("{} no está conectado", d.title()));
             controls = controls
                 .child(
                     self.tool("project", "screen", "Proyectar", true, open, cx)
@@ -1125,7 +1138,8 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(self.screens.saved.destination()),
+                            .when(absent.is_some(), |el| el.text_color(rgb(0xffdc9c)))
+                            .child(absent.unwrap_or_else(|| self.screens.saved.destination())),
                     )
                     .child(muted("Cambiar").flex_none()),
                 );
@@ -1210,7 +1224,7 @@ impl Workspace {
                             cx,
                         )),
                 )
-                .child(row().flex_none().child(big(
+                .child(row().flex_none().gap_2().child(big(
                     "live-logo",
                     "media",
                     "Mostrar logo",
